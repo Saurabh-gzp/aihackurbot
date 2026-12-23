@@ -489,32 +489,109 @@ def _as_text(v):
     if isinstance(v, str):
         return v
     if isinstance(v, list):
-        out = []
-        for p in v:
-            if isinstance(p, str):
-                out.append(p)
-            elif isinstance(p, dict):
-                out.append(p.get("text") or p.get("content") or "")
-        return "".join(out)
+        return "".join(_as_text(p) for p in v)
     if isinstance(v, dict):
-        return v.get("text") or v.get("content") or ""
+        for k in ("text", "content", "output_text", "value"):
+            if v.get(k):
+                return _as_text(v[k])
+        return ""
     return str(v)
+
+def _split_parts(v):
+    """(content, reasoning) from a content-parts list. Some providers
+    (Raon/Krafton-style, Anthropic-compat) put thinking in typed parts
+    inside content instead of a separate reasoning field."""
+    if not isinstance(v, list):
+        return _as_text(v), ""
+    content, reason = [], []
+    for p in v:
+        if isinstance(p, dict) and str(p.get("type") or "").lower() in (
+                "thinking", "reasoning", "thought", "analysis",
+                "reasoning_content", "redacted_thinking"):
+            reason.append(_as_text(p))
+        else:
+            content.append(_as_text(p))
+    return "".join(content), "".join(reason)
 
 def extract_delta(payload):
     """(content, reasoning) from any OpenAI-compatible stream chunk:
-    OpenAI, DeepSeek, Gemini, Claude-compat, Cohere, Qwen, Groq, OpenRouter..."""
+    OpenAI, DeepSeek, Gemini, Claude-compat, Cohere, Qwen, Groq, OpenRouter,
+    Raon... Content may hide in text/output_text/refusal or typed parts;
+    reasoning in reasoning_content/reasoning/thinking/thought/analysis."""
     try:
-        choice = (payload.get("choices") or [{}])[0]
+        if not isinstance(payload, dict):
+            return "", ""
+        choice = (payload.get("choices") or [{}])[0] or {}
     except Exception:
         return "", ""
     d = choice.get("delta") or choice.get("message") or {}
-    content = _as_text(d.get("content")) or _as_text(choice.get("text")) or _as_text(d.get("refusal"))
+    if not isinstance(d, dict):
+        d = {}
+    content, part_reason = _split_parts(d.get("content"))
+    if not content:
+        content = (_as_text(d.get("text")) or _as_text(d.get("output_text"))
+                   or _as_text(choice.get("text"))
+                   or _as_text(choice.get("output_text"))
+                   or _as_text(d.get("refusal"))
+                   or _as_text(payload.get("output_text")))
+    # Anthropic-style top-level delta: {"delta": {"type": "text_delta", "text": ...}}
+    if not content and isinstance(payload.get("delta"), dict):
+        pd = payload["delta"]
+        if "thinking" in str(pd.get("type") or ""):
+            part_reason += _as_text(pd.get("thinking") or pd.get("text"))
+        else:
+            content = _as_text(pd.get("text"))
     reason = (_as_text(d.get("reasoning_content")) or _as_text(d.get("reasoning"))
-              or _as_text(d.get("thinking")) or _as_text(d.get("thought")))
+              or _as_text(d.get("thinking")) or _as_text(d.get("thought"))
+              or _as_text(d.get("reasoning_text")) or _as_text(d.get("analysis"))
+              or part_reason)
     if not reason and isinstance(d.get("reasoning_details"), list):
         reason = "".join(_as_text(x.get("text") if isinstance(x, dict) else x)
                          for x in d["reasoning_details"])
     return content, reason
+
+def _finish_reason(payload):
+    try:
+        return (payload.get("choices") or [{}])[0].get("finish_reason") or ""
+    except Exception:
+        return ""
+
+_META_REASON = re.compile(
+    r"^\s*(we need|i need|i should|i must|the user|the question|"
+    r"let'?s think|thinking\b|reasoning\b|first,?\s+(i|we)\b|"
+    r"to answer\b|this (is|seems) (a|an|the)\b|analysis\b|"
+    r"the prompt|they (are|want|asked)|user (is|wants|asked))", re.I)
+
+def reasoning_as_reply(reason, finish_reason=""):
+    """Some models return HTTP 200 with content empty/null and the actual
+    answer only in reasoning_content. Use it ONLY when there is no content
+    at all and it looks like an answer, not chain-of-thought planning.
+    A length-truncated reasoning blob is never an answer."""
+    t = (reason or "").strip()
+    if not t:
+        return ""
+    for tag in ("think", "thinking", "reasoning"):
+        t = re.sub(rf"</?{tag}>", "", t, flags=re.I).strip()
+    m = re.search(r"(?i)(?:final answer|answer|response)\s*:\s*(.+)$", t, flags=re.S)
+    if m and m.group(1).strip():
+        return clean_reply(m.group(1))
+    if str(finish_reason).lower() in ("length", "max_tokens", "max_output_tokens"):
+        return ""
+    if len(t) > 4000 or _META_REASON.match(t):
+        return ""
+    if re.search(r"(?i)\b(the user is asking|we need to|i should respond|"
+                 r"let me think|chain of thought)\b", t[:600]):
+        return ""
+    return clean_reply(t)
+
+def extract_reply_text(payload):
+    """Final reply text from a non-stream response: content first, then
+    answer-looking reasoning when content is empty."""
+    content, reason = extract_delta(payload)
+    reply = clean_reply(content)
+    if reply:
+        return reply
+    return reasoning_as_reply(reason, _finish_reason(payload))
 
 STOPPED = set()
 ACTIVE = {}  # user_id -> set of draft_ids currently generating
@@ -778,13 +855,15 @@ def _usage_tokens(data):
         return None
 
 def _provider_failure_alert(api, status, kind, detail, cooldown, now):
-    """Alert owner only when ALL attempts (all models) of this provider
-    failed for this request - not per model. Attempts carry _req_id /
-    _prov_total / _prov_models stamps from ordered_apis. Unstamped calls
-    keep the old immediate alert."""
+    """Record a provider failure for this request WITHOUT alerting yet.
+    Owner is alerted only if the WHOLE request fails (all providers):
+    _flush_provider_failures() at the overall-failure site. If a fallback
+    provider succeeds, record_result(ok) discards the pending failures -
+    no alert when the user still got a reply. Stats/usage logging is
+    unaffected (record_result always logs). Unstamped calls (no request
+    context, so no fallback tracking possible) keep the immediate alert."""
     prov = provider_name(api.get("name", "?"))
-    total = api.get("_prov_total") or 0
-    if not api.get("_req_id") or not total:
+    if not api.get("_req_id"):
         owner_alert(f"Provider {prov} ({kind})",
                     f"key {api.get('name')} model {api.get('model')}: {detail or 'failed'}"
                     + (f" - key cooled {int(cooldown-now)}s" if cooldown else ""),
@@ -792,28 +871,46 @@ def _provider_failure_alert(api, status, kind, detail, cooldown, now):
                     throttle_key=f"prov|{api.get('base_url')}|{status}")
         return
     key = (api["_req_id"], api.get("base_url"), kind)
-    alert = None
     with _prov_fail_lock:
-        if len(_prov_fail) > 200:  # prune stale partial trackers
+        if len(_prov_fail) > 200:  # prune stale trackers (crashed requests)
             for k in [k for k, v in _prov_fail.items() if now - v["ts"] > 3600]:
                 _prov_fail.pop(k, None)
         tr = _prov_fail.setdefault(key, {"fails": 0, "models": [], "ts": now})
         tr["fails"] += 1
         tr["ts"] = now
+        tr.update(prov=prov, kind=kind, status=status,
+                  detail=detail or "failed", key_name=api.get("name"),
+                  model=api.get("model"), base=api.get("base_url"),
+                  cooled=int(cooldown - now) if cooldown else 0)
         if api.get("model") not in tr["models"]:
             tr["models"].append(api.get("model"))
-        if tr["fails"] >= total:
-            alert = (list(tr["models"]), tr["fails"])
-            _prov_fail.pop(key, None)
-    if alert:
-        models, fails = alert
-        owner_alert(f"Provider {prov} ({kind}) - all models failed",
-                    f"{fails} attempts, models tried: {', '.join(map(str, models))}. "
-                    f"Last: key {api.get('name')} model {api.get('model')}: "
-                    f"{detail or 'failed'}"
-                    + (f" - key cooled {int(cooldown-now)}s" if cooldown else ""),
-                    code=status or "network",
-                    throttle_key=f"prov|{api.get('base_url')}|{kind}")
+
+def _discard_provider_failures(req_id):
+    """Request succeeded via some provider: drop pending failure records
+    so no provider alert fires for a request the user never noticed."""
+    if not req_id:
+        return
+    with _prov_fail_lock:
+        for k in [k for k in _prov_fail if k[0] == req_id]:
+            _prov_fail.pop(k, None)
+
+def _flush_provider_failures(req_id):
+    """Overall request failure: now alert owner once per failed provider
+    with the full attempt summary. Returns number of providers alerted."""
+    if not req_id:
+        return 0
+    with _prov_fail_lock:
+        pending = [_prov_fail.pop(k) for k in list(_prov_fail) if k[0] == req_id]
+    for tr in pending:
+        owner_alert(f"Provider {tr['prov']} ({tr['kind']}) - all models failed",
+                    f"{tr['fails']} attempts, models tried: "
+                    f"{', '.join(map(str, tr['models']))}. "
+                    f"Last: key {tr['key_name']} model {tr['model']}: "
+                    f"{tr['detail']}"
+                    + (f" - key cooled {tr['cooled']}s" if tr.get("cooled") else ""),
+                    code=tr.get("status") or "network",
+                    throttle_key=f"prov|{tr.get('base')}|{tr['kind']}")
+    return len(pending)
 
 def record_result(api, ok, status, latency_ms, tokens=None, user_id=None,
                   kind="text", detail=""):
@@ -822,9 +919,9 @@ def record_result(api, ok, status, latency_ms, tokens=None, user_id=None,
     try:
         now = time.time()
         if ok:
-            if api.get("_req_id"):
-                with _prov_fail_lock:
-                    _prov_fail.pop((api["_req_id"], api.get("base_url"), kind), None)
+            # Fallback worked: pending provider failures for this request
+            # must NOT alert the owner.
+            _discard_provider_failures(api.get("_req_id"))
             if api.get("fail_count") or api.get("cooldown_until"):
                 _api_coll(api).update_one(_api_filter(api),
                     {"$set": {"fail_count": 0, "cooldown_until": 0}})
@@ -957,6 +1054,7 @@ def ai_stream(chat_id, user_id, text, hist_key=None):
             {"text": "🔄 Regenerate", "callback_data": "regen", "style": "primary"},
             {"text": "📋 Copy", "copy_text": {"text": reply[:256]}, "style": "success"}]]}
         deliver_reply(chat_id, text, reply, reply_markup=markup)
+        _discard_provider_failures(attempts[0].get("_req_id") if attempts else None)
         maybe_voice_reply(chat_id, user_id, reply)
         STOPPED.discard(draft_id)
         ACTIVE.get(user_id, set()).discard(draft_id)
@@ -967,8 +1065,11 @@ def ai_stream(chat_id, user_id, text, hist_key=None):
         if tried < len(attempts):  # more models to try: tell user, no details
             tg("sendMessageDraft", chat_id=chat_id, draft_id=draft_id,
                text=wait_text(tried, req_start), can_stop=True)
-    for api in attempts:
+    idx = 0
+    while idx < len(attempts):
+        api = attempts[idx]; idx += 1
         full = ""; tried += 1; t0 = time.time(); tok = None
+        content_full = ""; reason_full = ""; finish_r = ""
         try:
             with SESSION.post(api["base_url"].rstrip("/") + "/chat/completions",
                 headers={"Authorization": f"Bearer {api['api_key']}"},
@@ -993,9 +1094,11 @@ def ai_stream(chat_id, user_id, text, hist_key=None):
                     try:
                         chunk = json.loads(payload)
                         delta, reason = extract_delta(chunk)
+                        finish_r = _finish_reason(chunk) or finish_r
                         tok = _usage_tokens(chunk) or tok
                     except Exception:
                         continue
+                    content_full += delta; reason_full += reason
                     if reason:
                         full = "<think>" + reason + "</think>" + full if "<think>" not in full else full.replace("</think>", reason + "</think>", 1)
                     full += delta
@@ -1013,18 +1116,25 @@ def ai_stream(chat_id, user_id, text, hist_key=None):
                            text="\n\n".join(parts) or "🤔 Thinking…", parse_mode="HTML", can_stop=True)
                         last_push = time.time()
                 reply = clean_reply(full)
+                if not reply and not clean_reply(content_full):
+                    # 200 with empty content: answer may be in reasoning only
+                    reply = reasoning_as_reply(reason_full, finish_r)
                 if reply:
                     record_result(api, True, 200, (time.time()-t0)*1000, tokens=tok,
                                   user_id=user_id, kind="text")
                     return finish(reply + ("\n\n⏹ Stopped" if draft_id in STOPPED else ""))
                 if draft_id in STOPPED:  # stopped during thinking: do not retry
+                    _discard_provider_failures(api.get("_req_id"))
                     STOPPED.discard(draft_id)
                     ACTIVE.get(user_id, set()).discard(draft_id)
                     send(chat_id, "⏹ Stopped")
                     return True
-                # thinking-only / empty reply: fall through to next API
+                # Empty reply (transient on some providers): retry SAME
+                # model once before failing over to the next model/provider.
                 record_result(api, False, 200, (time.time()-t0)*1000,
                               user_id=user_id, kind="text", detail="empty reply")
+                if not api.get("_empty_retry"):
+                    attempts.insert(idx, {**api, "_empty_retry": True})
                 show_waiting()
         except Exception as e:
             print("stream fail", api.get("name"), scrub(e))
@@ -1040,6 +1150,8 @@ def ai_stream(chat_id, user_id, text, hist_key=None):
     STOPPED.discard(draft_id)
     ACTIVE.get(user_id, set()).discard(draft_id)
     if tried:
+        # Overall failure: only NOW alert per-provider summaries.
+        _flush_provider_failures(attempts[0].get("_req_id") if attempts else None)
         owner_alert("All providers down (stream)",
                     f"{tried} attempts tried, none replied. User {user_id}",
                     throttle_key="alldown|stream")
@@ -1055,7 +1167,10 @@ def ai_reply(user_id, text, hist_key=None, store=True):
     msgs += [{"role": h["role"], "content": h["content"]} for h in hist]
     msgs.append({"role": "user", "content": text})
     last_err = "No API configured. Admin: /addapi name|base_url|api_key|model"
-    for api in ordered_apis("text", user_id):
+    attempts = ordered_apis("text", user_id)
+    idx = 0
+    while idx < len(attempts):
+        api = attempts[idx]; idx += 1
         t0 = time.time()
         try:
             r = SESSION.post(api["base_url"].rstrip("/") + "/chat/completions",
@@ -1063,7 +1178,7 @@ def ai_reply(user_id, text, hist_key=None, store=True):
                 json={"model": api["model"], "messages": fit_history(list(msgs), api.get("context_length"))},
                 timeout=120)
             data = r.json()
-            reply = clean_reply(extract_delta(data)[0])
+            reply = extract_reply_text(data) if r.status_code == 200 else ""
             if reply and r.status_code == 200:
                 record_result(api, True, 200, (time.time()-t0)*1000,
                               tokens=_usage_tokens(data), user_id=user_id, kind="text")
@@ -1077,12 +1192,16 @@ def ai_reply(user_id, text, hist_key=None, store=True):
             last_err = f"{api['name']}: HTTP {r.status_code} {detail or 'empty reply'}"[:220]
             record_result(api, False, r.status_code, (time.time()-t0)*1000,
                           user_id=user_id, kind="text", detail=scrub(detail or "empty reply"))
+            if r.status_code == 200 and not reply and not api.get("_empty_retry"):
+                # Empty 200 is often transient: retry same model once.
+                attempts.insert(idx, {**api, "_empty_retry": True})
         except Exception as e:
             last_err = f"{api['name']}: {scrub(e)}"[:220]
             print("API fail", last_err)
             record_result(api, False, 0, (time.time()-t0)*1000,
                           user_id=user_id, kind="text", detail=scrub(e))
     print("all providers failed:", scrub(last_err))
+    _flush_provider_failures(attempts[0].get("_req_id") if attempts else None)
     owner_alert("All providers down (reply)", last_err, throttle_key="alldown|reply")
     if user_id == ADMIN_ID or has_own_api(user_id):
         return "⚠️ " + last_err
@@ -2023,7 +2142,8 @@ def send_help(chat_id, user_id, message_id=None):
 
 def speak_text(chat_id, user_id, text):
     """TTS via voice-capable API. Returns True if voice sent."""
-    for api in ordered_apis("voice", user_id):
+    attempts = ordered_apis("voice", user_id)
+    for api in attempts:
         if "voice" not in api_caps(api):
             continue
         t0 = time.time()
@@ -2046,6 +2166,8 @@ def speak_text(chat_id, user_id, text):
             record_result(api, False, 0, (time.time()-t0)*1000,
                           user_id=user_id, kind="voice", detail=scrub(e))
             continue
+    if attempts:
+        _flush_provider_failures(attempts[0].get("_req_id"))
     return False
 
 def maybe_voice_reply(chat_id, user_id, reply):
@@ -2136,10 +2258,13 @@ def _vision_reply(chat_id, user_id, hist_key, caption, raw_images, label):
                     data = r.json()
                 except Exception:
                     data = {}
-                reply = clean_reply(extract_delta(data)[0]) \
+                reply = extract_reply_text(data) \
                     if r.status_code == 200 else ""
                 if not reply and r.status_code == 200 and max_dim == 1024:
-                    continue  # smaller-image retry, don't record yet
+                    record_result(api, False, 200, (time.time() - t0) * 1000,
+                                  tokens=_usage_tokens(data), user_id=user_id,
+                                  kind="vision", detail="empty reply")
+                    continue  # retry SAME model once with smaller images
                 record_result(api, bool(reply), r.status_code,
                               (time.time() - t0) * 1000,
                               tokens=_usage_tokens(data), user_id=user_id,
@@ -2171,6 +2296,8 @@ def _vision_reply(chat_id, user_id, hist_key, caption, raw_images, label):
                 break
     if wait_mid:
         tg("deleteMessage", chat_id=chat_id, message_id=wait_mid)
+    if vision_attempts:  # all vision providers failed: alert now, not before
+        _flush_provider_failures(vision_attempts[0].get("_req_id"))
     return None
 
 def _ffmpeg_exe():
@@ -2531,7 +2658,8 @@ def handle(msg):
             f = tg("getFile", file_id=media["file_id"])["result"]
             audio = SESSION.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{f['file_path']}", timeout=30).content
             transcript = None
-            for api in ordered_apis("audio", user_id):
+            audio_attempts = ordered_apis("audio", user_id)
+            for api in audio_attempts:
                 if "audio" not in api_caps(api):
                     continue
                 t0 = time.time()
@@ -2556,6 +2684,8 @@ def handle(msg):
                 if not ai_stream(chat_id, user_id, transcript, hist_key=hist_key):
                     deliver_reply(chat_id, transcript, ai_reply(user_id, transcript, hist_key=hist_key))
             else:
+                if audio_attempts:
+                    _flush_provider_failures(audio_attempts[0].get("_req_id"))
                 send(chat_id, "⚠️ Could not understand the voice — the admin needs to add an audio/Whisper model and set it as the ⭐ Audio default.")
         except Exception as e:
             owner_alert("Voice handler", e)
@@ -4053,7 +4183,7 @@ def health_server():
     from http.server import BaseHTTPRequestHandler, HTTPServer
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
-            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-broadcast")
+            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-emptyfix")
         def log_message(self, *a): pass
     HTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), H).serve_forever()
 
