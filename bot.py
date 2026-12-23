@@ -221,7 +221,7 @@ def ai_stream(chat_id, user_id, text):
                     except Exception:
                         continue
                     full += delta
-                    if time.time() - last_push > 0.7 and full.strip():
+                    if time.time() - last_push > 0.35 and full.strip():
                         shown = clean_reply(full)
                         if len(shown) > 3900:
                             shown = "… (continued)\n\n" + shown[-3850:]
