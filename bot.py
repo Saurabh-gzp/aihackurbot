@@ -42,6 +42,31 @@ def set_system_prompt(text):
     config.update_one({"_id": "system_prompt"}, {"$set": {"text": text}}, upsert=True)
     _cfg_cache["sysprompt"] = (text or DEFAULT_SYSTEM, time.time())
 
+# Image models (/images/generations) have NO system role — only a prompt
+# field. The chat system prompt is therefore NOT sent to image calls by
+# default (persona/format rules would break generation and can trip the
+# provider safety filter). Owner can set a separate image style/instruction
+# text that is prepended to every image prompt, and optionally also prepend
+# the main chat system prompt (OFF by default, capped).
+IMG_SYS_MAX = 1000  # max chars prepended to an image prompt
+
+def get_image_system_prompt():
+    return (cfg("image_system_prompt", "") or "").strip()
+
+def image_use_main_prompt():
+    return bool(cfg("image_use_main_prompt", False))
+
+def effective_image_prompt(prompt):
+    """User image prompt with owner style/instructions prepended."""
+    parts = []
+    if image_use_main_prompt():
+        parts.append(get_system_prompt().strip())
+    img_sys = get_image_system_prompt()
+    if img_sys:
+        parts.append(img_sys)
+    prefix = "\n".join(p for p in parts if p)[:IMG_SYS_MAX].strip()
+    return f"{prefix}\n{prompt}" if prefix else prompt
+
 LANGUAGES = {
     "en": ("🇬🇧 English",
            "Always reply in English. Only switch language if the user explicitly asks for another language."),
@@ -1632,7 +1657,8 @@ def admin_panel_markup():
         [{"text": "➕ Add API Provider", "callback_data": "adm:add", "style": "success"}],
         [{"text": "📋 My APIs", "callback_data": "adm:list", "style": "primary"},
          {"text": "📊 Stats", "callback_data": "adm:stats", "style": "primary"}],
-        [{"text": "📝 System Prompt", "callback_data": "adm:sysprompt", "style": "primary"}],
+        [{"text": "📝 System Prompt", "callback_data": "adm:sysprompt", "style": "primary"},
+         {"text": "🎨 Image Prompt", "callback_data": "adm:imgsys", "style": "primary"}],
         [{"text": "🧹 Clear All Chats", "callback_data": "adm:clearall", "style": "danger"}],
         [{"text": "👥 Users", "callback_data": "adm:users", "style": "primary"},
          {"text": "🔧 Maintenance", "callback_data": "adm:maint", "style": "danger"}],
@@ -1987,6 +2013,31 @@ def send_sysprompt(chat_id, message_id=None):
             [{"text": "⬅️ Owner Panel", "callback_data": "adm:panel"}]]},
         message_id=message_id)
 
+def send_image_sysprompt(chat_id, message_id=None):
+    cur = get_image_system_prompt()
+    preview = cur if len(cur) <= 1000 else cur[:1000] + f"\n… ({len(cur)} chars total, first {IMG_SYS_MAX} used)"
+    main_on = image_use_main_prompt()
+    edit_or_send(chat_id,
+        "🎨 Image System Prompt\n\n"
+        "Image models have no system role — only a prompt field. "
+        "This text is prepended to every image create/edit prompt as "
+        "style/instruction (e.g. 'ultra detailed, cinematic lighting, "
+        "no text in image').\n\n"
+        f"Current: {preview if cur else '(not set)'}\n\n"
+        f"Use main chat system prompt for images: {'ON' if main_on else 'OFF'}\n"
+        "⚠️ Main prompt contains persona/format rules — it can break "
+        "image generation or trigger the safety filter. Keep OFF unless "
+        "you really want it. Prepended text is capped at "
+        f"{IMG_SYS_MAX} chars.",
+        reply_markup={"inline_keyboard": [
+            [{"text": "✏️ Change Image Prompt", "callback_data": "adm:imgsyschange"}],
+            [{"text": "🗑 Clear Image Prompt", "callback_data": "adm:imgsysclear"}],
+            [{"text": f"{'✅' if main_on else '⬜'} Use main system prompt: "
+                      f"{'ON' if main_on else 'OFF'}",
+              "callback_data": "adm:imgsysmain"}],
+            [{"text": "⬅️ Owner Panel", "callback_data": "adm:panel"}]]},
+        message_id=message_id)
+
 def start_add_flow(chat_id, user_id, message_id=None):
     clear_state(user_id)
     set_state(user_id, step="name", mode="add")
@@ -2022,6 +2073,18 @@ def handle_admin_text(msg):
         clear_state(user_id)
         send(chat_id, f"✅ System prompt updated ({len(text)} chars). The bot will use this prompt from now on.")
         send_sysprompt(chat_id)
+        return True
+    if step == "imgsysprompt":
+        if len(text) < 3:
+            send(chat_id, "❌ Prompt is too short. Send again or /cancel:")
+            return True
+        set_cfg("image_system_prompt", text)
+        clear_state(user_id)
+        note = (f" Only the first {IMG_SYS_MAX} chars are prepended."
+                if len(text) > IMG_SYS_MAX else "")
+        send(chat_id, f"✅ Image system prompt updated ({len(text)} chars). "
+                      f"It will be prepended to every image prompt.{note}")
+        send_image_sysprompt(chat_id)
         return True
     if step == "name":
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,30}", text):
@@ -2652,9 +2715,13 @@ def generate_image_reply(chat_id, user_id, hist_key, prompt, raw_image=None):
         threading.Thread(target=_wait_tick, daemon=True).start()
     last_err = ""
     failures = []
+    # Image API has no system role: owner image style/instructions (and,
+    # only if owner enabled it, main chat prompt) ride inside the prompt.
+    # Caption/history below keep the user's original prompt.
+    eff_prompt = effective_image_prompt(prompt)
     for api in attempts[:8]:
         t0 = time.time()
-        img, status, detail = _image_call(api, prompt, raw_image)
+        img, status, detail = _image_call(api, eff_prompt, raw_image)
         record_result(api, bool(img), status, (time.time() - t0) * 1000,
                       user_id=user_id, kind="image",
                       detail="" if img else detail)
@@ -3665,6 +3732,24 @@ def handle_callback(cb):
             config.delete_one({"_id": "system_prompt"})
             _cfg_cache.pop("sysprompt", None)
             send_sysprompt(chat_id, message_id=mid)
+        elif action == "imgsys":
+            send_image_sysprompt(chat_id, message_id=mid)
+        elif action == "imgsyschange":
+            clear_state(user_id)
+            set_state(user_id, step="imgsysprompt")
+            edit_or_send(chat_id,
+                "✏️ Send the image system prompt (style/instruction text "
+                "prepended to every image prompt):\n\n"
+                "Example: ultra detailed, cinematic lighting, sharp focus, "
+                "no text or watermark in image\n\n/cancel to stop.",
+                reply_markup={"inline_keyboard":[[{"text":"❌ Cancel","callback_data":"adm:imgsys"}]]},
+                message_id=mid)
+        elif action == "imgsysclear":
+            set_cfg("image_system_prompt", "")
+            send_image_sysprompt(chat_id, message_id=mid)
+        elif action == "imgsysmain":
+            set_cfg("image_use_main_prompt", not image_use_main_prompt())
+            send_image_sysprompt(chat_id, message_id=mid)
         elif action == "stats":
             edit_or_send(chat_id, stats_text(),
                           reply_markup={"inline_keyboard":[[{"text":"🔄 Refresh","callback_data":"adm:stats","style":"primary"},
@@ -4778,7 +4863,7 @@ def health_server():
     from http.server import BaseHTTPRequestHandler, HTTPServer
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
-            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-imgfix")
+            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-imgsys")
         def log_message(self, *a): pass
     HTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), H).serve_forever()
 
