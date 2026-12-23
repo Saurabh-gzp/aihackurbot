@@ -109,10 +109,10 @@ def deliver_reply(chat_id, question, reply, reply_markup=None):
             tg("sendMessage", **kw)
     if len(reply) > 3900:
         words = re.findall(r"[A-Za-z0-9']+", question or "")[:4]
-        fname = (" ".join(words) or "response") + ".txt"
+        fname = (" ".join(words) or "response") + ".md"
         requests.post(f"{TG}/sendDocument",
             data={"chat_id": chat_id, "caption": "📄 Complete response"},
-            files={"document": (fname, io.BytesIO(reply.encode()), "text/plain")},
+            files={"document": (fname, io.BytesIO(reply.encode()), "text/markdown")},
             timeout=60)
 
 def send_rich(chat_id, markdown, reply_markup=None):
