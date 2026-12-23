@@ -311,6 +311,7 @@ def extract_delta(payload):
     return content, reason
 
 STOPPED = set()
+ACTIVE = {}  # user_id -> set of draft_ids currently generating
 _rr = 0
 _rr_own = 0
 
@@ -325,6 +326,7 @@ def ai_stream(chat_id, user_id, text, hist_key=None):
     msgs.append({"role": "user", "content": text})
     draft_id = (int(time.time() * 1000) * 1000 + user_id % 1000) % 2000000000
     STOPPED.discard(draft_id)
+    ACTIVE.setdefault(user_id, set()).add(draft_id)
     tg("sendMessageDraft", chat_id=chat_id, draft_id=draft_id, text="", can_stop=True)
     def finish(reply):
         history.insert_many([
@@ -337,6 +339,7 @@ def ai_stream(chat_id, user_id, text, hist_key=None):
             {"text": "📋 Copy", "copy_text": {"text": reply[:256]}, "style": "success"}]]}
         deliver_reply(chat_id, text, reply, reply_markup=markup)
         STOPPED.discard(draft_id)
+        ACTIVE.get(user_id, set()).discard(draft_id)
         return True
     for api in ordered_apis("text", user_id):
         full = ""
@@ -382,6 +385,7 @@ def ai_stream(chat_id, user_id, text, hist_key=None):
                     return finish(reply + ("\n\n⏹ Stopped" if draft_id in STOPPED else ""))
                 if draft_id in STOPPED:  # stopped during thinking: do not retry
                     STOPPED.discard(draft_id)
+                    ACTIVE.get(user_id, set()).discard(draft_id)
                     send(chat_id, "⏹ Stopped")
                     return True
                 # thinking-only / empty reply: fall through to next API
@@ -394,6 +398,7 @@ def ai_stream(chat_id, user_id, text, hist_key=None):
                 except Exception:
                     pass
     STOPPED.discard(draft_id)
+    ACTIVE.get(user_id, set()).discard(draft_id)
     return False
 
 def ai_reply(user_id, text, hist_key=None, store=True):
@@ -1375,6 +1380,12 @@ def handle(msg):
         requests.post(f"{TG}/sendDocument", data={"chat_id": chat_id, "caption": "📄 Your chat history"},
             files={"document": ("chat-history.md", io.BytesIO(data.encode()), "text/markdown")}, timeout=30)
         return
+    if cmd0 == "/stop":
+        drafts = ACTIVE.get(user_id) or set()
+        if drafts:
+            STOPPED.update(drafts)
+            return send(chat_id, "⏹ Stopping…")
+        return send(chat_id, "Nothing is generating right now.")
     if cmd0 == "/reset":
         history.delete_many({"user_id": hist_key})
         return send(chat_id, tr(user_id, "cleared"))
@@ -1986,7 +1997,7 @@ def health_server():
     from http.server import BaseHTTPRequestHandler, HTTPServer
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
-            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-provider-grouping-3")
+            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-stop-cmd")
         def log_message(self, *a): pass
     HTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), H).serve_forever()
 
@@ -2004,6 +2015,7 @@ def main():
     tg("setMyCommands", commands=[
         {"command": "start", "description": "Start / main menu"},
         {"command": "settings", "description": "Language settings"},
+        {"command": "stop", "description": "Stop AI response instantly"},
         {"command": "reset", "description": "Clear chat history"},
         {"command": "me", "description": "My profile & limit"},
         {"command": "export", "description": "Download chat history"},
