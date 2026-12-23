@@ -890,6 +890,21 @@ def stats_text():
                 f"Messages: {history.count_documents({})}\n"
                 f"APIs: {apis.count_documents({})}")
 
+WAIT_MSGS = [
+    "⏳ Please wait… there's a lot of rush right now. Trying another model…",
+    "⏳ Still waiting — models are busy. Trying the next one…",
+    "⏳ High rush right now, please hold on… switching model…",
+    "⏳ Almost there — trying another model for you…",
+]
+def wait_text(tried, start):
+    """Friendly user-facing waiting status. No provider/error details."""
+    msg = WAIT_MSGS[min(max(tried - 1, 0), len(WAIT_MSGS) - 1)]
+    elapsed = int(time.time() - start)
+    if elapsed >= 15:
+        msg += f" ({elapsed}s)"
+    return msg
+
+
 def ai_stream(chat_id, user_id, text, hist_key=None):
     """Stream reply via sendMessageDraft (Bot API 9.5), fallback to normal send.
     hist_key scopes history (group chats never see private history)."""
@@ -917,19 +932,25 @@ def ai_stream(chat_id, user_id, text, hist_key=None):
         STOPPED.discard(draft_id)
         ACTIVE.get(user_id, set()).discard(draft_id)
         return True
-    tried = 0
-    for api in ordered_apis("text", user_id):
+    attempts = ordered_apis("text", user_id)
+    tried = 0; req_start = time.time()
+    def show_waiting():
+        if tried < len(attempts):  # more models to try: tell user, no details
+            tg("sendMessageDraft", chat_id=chat_id, draft_id=draft_id,
+               text=wait_text(tried, req_start), can_stop=True)
+    for api in attempts:
         full = ""; tried += 1; t0 = time.time(); tok = None
         try:
             with SESSION.post(api["base_url"].rstrip("/") + "/chat/completions",
                 headers={"Authorization": f"Bearer {api['api_key']}"},
                 json={"model": api["model"], "messages": fit_history(list(msgs), api.get("context_length")), "stream": True},
-                timeout=180, stream=True) as r:
+                timeout=(10, 60), stream=True) as r:
                 if r.status_code != 200:
                     body = scrub(r.text[:200])
                     print("provider", api.get("name"), "HTTP", r.status_code, body, flush=True)
                     record_result(api, False, r.status_code, (time.time()-t0)*1000,
                                   user_id=user_id, kind="text", detail=body)
+                    show_waiting()
                     continue
                 full, last_push = "", 0
                 for line in r.iter_lines():
@@ -975,6 +996,7 @@ def ai_stream(chat_id, user_id, text, hist_key=None):
                 # thinking-only / empty reply: fall through to next API
                 record_result(api, False, 200, (time.time()-t0)*1000,
                               user_id=user_id, kind="text", detail="empty reply")
+                show_waiting()
         except Exception as e:
             print("stream fail", api.get("name"), scrub(e))
             record_result(api, False, 0, (time.time()-t0)*1000,
@@ -985,6 +1007,7 @@ def ai_stream(chat_id, user_id, text, hist_key=None):
                     return finish(partial + "\n\n⚠️ Connection interrupted — partial reply.")
                 except Exception:
                     pass
+            show_waiting()
     STOPPED.discard(draft_id)
     ACTIVE.get(user_id, set()).discard(draft_id)
     if tried:
@@ -1034,7 +1057,7 @@ def ai_reply(user_id, text, hist_key=None, store=True):
     owner_alert("All providers down (reply)", last_err, throttle_key="alldown|reply")
     if user_id == ADMIN_ID or has_own_api(user_id):
         return "⚠️ " + last_err
-    return "⚠️ All AI providers are busy right now. Please try again in a moment."
+    return "⚠️ Sorry, all models are busy right now — there's a lot of rush. Please try again in a minute."
 
 
 # ---------- Model capabilities & category defaults ----------
@@ -2110,7 +2133,9 @@ def _vision_reply(chat_id, user_id, hist_key, caption, raw_images, label):
         {"_id": 0, "role": 1, "content": 1}).sort("ts", -1).limit(4))[::-1]
     base_msgs = [{"role": "system", "content": system_prompt(user_lang(user_id))}]
     base_msgs += [{"role": h["role"], "content": h["content"]} for h in recent]
-    for api in ordered_apis("vision", user_id):
+    vision_attempts = ordered_apis("vision", user_id)
+    wait_mid = None; v_start = time.time()
+    for vi, api in enumerate(vision_attempts):
         for max_dim in (1024, 512):  # 2nd pass only on empty reply
             t0 = time.time()
             try:
@@ -2142,13 +2167,23 @@ def _vision_reply(chat_id, user_id, hist_key, caption, raw_images, label):
                     markup = {"inline_keyboard": [[
                         {"text": "📋 Copy", "style": "success",
                          "copy_text": {"text": reply[:256]}}]]}
+                    if wait_mid:
+                        tg("deleteMessage", chat_id=chat_id, message_id=wait_mid)
                     deliver_reply(chat_id, caption, reply, reply_markup=markup)
                     return reply
+                if wait_mid is None and vi < len(vision_attempts) - 1:
+                    m = send(chat_id, wait_text(vi + 1, v_start))
+                    wait_mid = (m or {}).get("result", {}).get("message_id") or 0
                 break  # non-200 or still empty: next model/provider
             except Exception as e:
                 record_result(api, False, 0, (time.time() - t0) * 1000,
                               user_id=user_id, kind="vision", detail=scrub(e))
+                if wait_mid is None and vi < len(vision_attempts) - 1:
+                    m = send(chat_id, wait_text(vi + 1, v_start))
+                    wait_mid = (m or {}).get("result", {}).get("message_id") or 0
                 break
+    if wait_mid:
+        tg("deleteMessage", chat_id=chat_id, message_id=wait_mid)
     return None
 
 def _ffmpeg_exe():
@@ -3321,7 +3356,7 @@ def health_server():
     from http.server import BaseHTTPRequestHandler, HTTPServer
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
-            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-media")
+            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-waiting")
         def log_message(self, *a): pass
     HTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), H).serve_forever()
 
