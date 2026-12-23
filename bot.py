@@ -1,0 +1,996 @@
+import os, re, time, threading, html, json, requests
+from pymongo import MongoClient
+
+BOT_TOKEN = os.environ["BOT_TOKEN"]
+ADMIN_ID = int(os.environ["ADMIN_ID"])
+MONGO_URI = os.environ["MONGO_URI"]
+TG = f"https://api.telegram.org/bot{BOT_TOKEN}"
+
+db = MongoClient(MONGO_URI)["deepseek_bot"]
+apis = db["apis"]          # {name, base_url, api_key, model, priority, enabled}
+history = db["history"]    # {user_id, role, content, ts}
+users = db["users"]
+admin_state = db["admin_state"]  # owner-only add/change API flow state
+config = db["config"]
+allowed_chats = db["allowed_chats"]  # groups/channels owner added bot to
+DEFAULT_SYSTEM = "You are a helpful AI assistant. Be direct and useful."
+
+def get_system_prompt():
+    c = config.find_one({"_id": "system_prompt"}) or {}
+    return c.get("text") or DEFAULT_SYSTEM
+
+def set_system_prompt(text):
+    config.update_one({"_id": "system_prompt"}, {"$set": {"text": text}}, upsert=True)
+
+LANGUAGES = {
+    "en": ("🇬🇧 English",
+           "Always reply in English. Only switch language if the user explicitly asks for another language."),
+    "hi": ("🇮🇳 Hindi",
+           "Always reply in Hindi written in Devanagari script. Only switch language if the user explicitly asks for another language."),
+    "hinglish": ("💬 Hinglish",
+                 "Always reply in Hinglish: Hindi written in Roman/English letters, casual and friendly. "
+                 "Only switch language if the user explicitly asks for another language."),
+    "auto": ("🌐 Auto",
+             "Reply in the same language the user writes in. Short greetings like 'hi', 'hello', 'hey' "
+             "or /start must always get an English reply. Never reply in Turkish unless the user writes in Turkish."),
+}
+DEFAULT_LANG = "en"
+
+def system_prompt(lang):
+    rule = LANGUAGES.get(lang, LANGUAGES[DEFAULT_LANG])[1]
+    return f"{get_system_prompt()}\n\n{rule}"
+
+def user_lang(user_id):
+    u = users.find_one({"user_id": user_id}) or {}
+    return u.get("lang", DEFAULT_LANG)
+
+def tg(method, **kw):
+    try:
+        return requests.post(f"{TG}/{method}", json=kw, timeout=30).json()
+    except Exception as e:
+        print("TG error", e); return {}
+
+def md_to_html(text):
+    t = html.escape(text)
+    t = re.sub(r"```(\w*)\n(.*?)```", lambda m: f"<pre>{m.group(2)}</pre>", t, flags=re.S)
+    t = re.sub(r"`([^`\n]+)`", r"<code>\1</code>", t)
+    t = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", t, flags=re.S)
+    t = re.sub(r"(?<!\w)\*([^\*\n]+)\*(?!\w)", r"<i>\1</i>", t)
+    t = re.sub(r"^#{1,6} (.+)$", r"<b>\1</b>", t, flags=re.M)
+    return t
+
+def send(chat_id, text, reply_markup=None):
+    last = None
+    for i in range(0, len(text), 4000):
+        chunk = text[i:i+4000]
+        kw = {"chat_id": chat_id, "text": md_to_html(chunk), "parse_mode": "HTML",
+              "link_preview_options": {"is_disabled": True}}
+        if reply_markup and i == 0:
+            kw["reply_markup"] = reply_markup
+        r = tg("sendMessage", **kw)
+        if not r.get("ok"):
+            kw.pop("parse_mode"); kw["text"] = chunk
+            r = tg("sendMessage", **kw)
+        last = r
+    return last
+
+def edit_or_send(chat_id, text, reply_markup=None, message_id=None):
+    if message_id:
+        kw={"chat_id":chat_id,"message_id":message_id,"text":md_to_html(text[:4000]),
+            "parse_mode":"HTML","link_preview_options":{"is_disabled":True}}
+        if reply_markup: kw["reply_markup"]=reply_markup
+        r=tg("editMessageText",**kw)
+        if r.get("ok") or "message is not modified" in str(r.get("description","")):
+            return
+    send(chat_id,text,reply_markup=reply_markup)
+
+def menu_keyboard(user_id):
+    rows = [[{"text": "⚙️ Settings"}, {"text": "🧹 Reset Chat"}],
+            [{"text": "❓ Help"}]]
+    if user_id == ADMIN_ID:
+        rows.append([{"text": "👑 Admin Panel"}])
+    return {"keyboard": rows, "resize_keyboard": True, "is_persistent": True}
+
+def settings_markup(current):
+    rows, row = [], []
+    for code, (label, _) in LANGUAGES.items():
+        mark = "✅ " if code == current else ""
+        row.append({"text": mark + label, "callback_data": f"lang:{code}"})
+        if len(row) == 2:
+            rows.append(row); row = []
+    if row:
+        rows.append(row)
+    return {"inline_keyboard": rows}
+
+def send_settings(chat_id, user_id, message_id=None):
+    current = user_lang(user_id)
+    edit_or_send(chat_id,
+         f"⚙️ Settings\n\n🌐 Language: {LANGUAGES[current][0]}\n\n"
+         "Choose your reply language below. It applies to all your chats with this bot.",
+         reply_markup=settings_markup(current), message_id=message_id)
+
+def ai_stream(chat_id, user_id, text):
+    """Stream reply via sendMessageDraft (Bot API 9.5), fallback to normal send."""
+    hist = list(history.find({"user_id": user_id}).sort("ts", -1).limit(20))[::-1]
+    msgs = [{"role": "system", "content": system_prompt(user_lang(user_id))}]
+    msgs += [{"role": h["role"], "content": h["content"]} for h in hist]
+    msgs.append({"role": "user", "content": text})
+    draft_id = int(time.time() * 1000) % 2000000000
+    for api in apis.find({"enabled": True}).sort("priority", 1):
+        try:
+            with requests.post(api["base_url"].rstrip("/") + "/chat/completions",
+                headers={"Authorization": f"Bearer {api['api_key']}"},
+                json={"model": api["model"], "messages": msgs, "max_tokens": 2000, "stream": True},
+                timeout=180, stream=True) as r:
+                if r.status_code != 200:
+                    continue
+                full, last_push = "", 0
+                for line in r.iter_lines():
+                    if not line or not line.startswith(b"data:"):
+                        continue
+                    payload = line[5:].strip()
+                    if payload == b"[DONE]":
+                        break
+                    try:
+                        delta = json.loads(payload)["choices"][0]["delta"].get("content") or ""
+                    except Exception:
+                        continue
+                    full += delta
+                    if time.time() - last_push > 0.7 and full.strip():
+                        tg("sendMessageDraft", chat_id=chat_id, draft_id=draft_id,
+                           text=md_to_html(full[-3900:]), parse_mode="HTML")
+                        last_push = time.time()
+                if full.strip():
+                    reply = full.strip()
+                    history.insert_many([
+                        {"user_id": user_id, "role": "user", "content": text, "ts": time.time()},
+                        {"user_id": user_id, "role": "assistant", "content": reply, "ts": time.time()}])
+                    users.update_one({"user_id": user_id},
+                        {"$set": {"last_prompt": text[:1000]}}, upsert=True)
+                    markup = {"inline_keyboard": [[
+                        {"text": "🔄 Regenerate", "callback_data": "regen"},
+                        {"text": "📋 Copy", "copy_text": {"text": reply[:256]}}]]}
+                    send(chat_id, reply, reply_markup=markup)
+                    return True
+        except Exception as e:
+            print("stream fail", api.get("name"), str(e)[:150])
+    return False
+
+def ai_reply(user_id, text):
+    hist = list(history.find({"user_id": user_id}).sort("ts", -1).limit(20))[::-1]
+    msgs = [{"role": "system", "content": system_prompt(user_lang(user_id))}]
+    msgs += [{"role": h["role"], "content": h["content"]} for h in hist]
+    msgs.append({"role": "user", "content": text})
+    last_err = "No API configured. Admin: /addapi name|base_url|api_key|model"
+    for api in apis.find({"enabled": True}).sort("priority", 1):
+        try:
+            r = requests.post(api["base_url"].rstrip("/") + "/chat/completions",
+                headers={"Authorization": f"Bearer {api['api_key']}"},
+                json={"model": api["model"], "messages": msgs, "max_tokens": 2000},
+                timeout=120)
+            data = r.json()
+            reply = data["choices"][0]["message"]["content"].strip()
+            if reply:
+                history.insert_many([
+                    {"user_id": user_id, "role": "user", "content": text, "ts": time.time()},
+                    {"user_id": user_id, "role": "assistant", "content": reply, "ts": time.time()}])
+                return reply
+            last_err = f"{api['name']}: empty reply"
+        except Exception as e:
+            last_err = f"{api['name']}: {str(e)[:200]}"
+            print("API fail", last_err)
+    return "⚠️ " + last_err
+
+# ---------- Owner-only API management (any OpenAI-compatible provider) ----------
+
+def normalize_base(url):
+    url = url.strip().rstrip("/")
+    for suffix in ("/chat/completions", "/completions", "/models"):
+        if url.endswith(suffix):
+            url = url[: -len(suffix)].rstrip("/")
+    return url
+
+def mask_key(key):
+    return "••••" + key[-4:] if len(key) > 4 else "••••"
+
+def fetch_models(base_url, api_key):
+    """GET {base}/models -> (model_id list, error string)."""
+    try:
+        r = requests.get(base_url.rstrip("/") + "/models",
+                         headers={"Authorization": f"Bearer {api_key}"}, timeout=30)
+        data = r.json()
+        items = data.get("data") or data.get("models") or []
+        models = []
+        for it in items:
+            mid = it.get("id") or it.get("name") if isinstance(it, dict) else str(it)
+            if mid and mid not in models:
+                models.append(mid)
+        if models:
+            return sorted(models), ""
+        err = (data.get("error") or {}).get("message") if isinstance(data.get("error"), dict) else data.get("error")
+        return [], f"HTTP {r.status_code}: {err or 'no models in response'}"
+    except Exception as e:
+        return [], str(e)[:200]
+
+def test_api(base_url, api_key, model):
+    """Real chat test -> (ok, detail)."""
+    try:
+        r = requests.post(base_url.rstrip("/") + "/chat/completions",
+            headers={"Authorization": f"Bearer {api_key}"},
+            json={"model": model, "max_tokens": 100,
+                  "messages": [{"role": "user", "content": "Reply with exactly: OK"}]},
+            timeout=90)
+        data = r.json()
+        reply = data["choices"][0]["message"]["content"].strip()
+        return (True, reply[:120]) if reply else (False, "empty reply")
+    except Exception as e:
+        try:
+            err = data.get("error", {})
+            detail = err.get("message") if isinstance(err, dict) else str(err)
+            return False, f"HTTP {r.status_code}: {detail or str(e)[:160]}"
+        except Exception:
+            return False, str(e)[:200]
+
+def set_state(user_id, **kw):
+    admin_state.update_one({"_id": user_id}, {"$set": kw}, upsert=True)
+
+def get_state(user_id):
+    return admin_state.find_one({"_id": user_id}) or {}
+
+def clear_state(user_id):
+    admin_state.delete_one({"_id": user_id})
+
+def admin_panel_markup():
+    return {"inline_keyboard": [
+        [{"text": "➕ Add API Provider", "callback_data": "adm:add"}],
+        [{"text": "📋 My APIs", "callback_data": "adm:list"},
+         {"text": "📊 Stats", "callback_data": "adm:stats"}],
+        [{"text": "📝 System Prompt", "callback_data": "adm:sysprompt"}],
+        [{"text": "🧹 Clear All Chats", "callback_data": "adm:clearall"}],
+        [{"text": "👥 Users", "callback_data": "adm:users"},
+         {"text": "🔧 Maintenance", "callback_data": "adm:maint"}],
+        [{"text": "🎁 Free Limit", "callback_data": "adm:freelimit"},
+         {"text": "📢 Channel", "callback_data": "adm:channel"}],
+    ]}
+
+def send_admin_panel(chat_id, message_id=None):
+    n = apis.count_documents({})
+    on = apis.count_documents({"enabled": True})
+    edit_or_send(chat_id,
+         f"👑 Owner Panel\n\nAPIs: {n} total, {on} enabled\n"
+         "Add unlimited providers (Cohere, OpenAI, OpenRouter, SenseNova, Inferway, "
+         "any OpenAI-compatible API). Bot tries them in priority order as fallback.",
+         reply_markup=admin_panel_markup(), message_id=message_id)
+
+def send_api_list(chat_id, message_id=None):
+    rows = []
+    for a in apis.find().sort("priority", 1):
+        icon = "🟢" if a["enabled"] else "🔴"
+        rows.append([{"text": f"{a['priority']}. {icon} {a['name']} — {a['model']}"[:60],
+                      "callback_data": f"adm:api:{a['name']}"}])
+    rows.append([{"text": "➕ Add API Provider", "callback_data": "adm:add"}])
+    rows.append([{"text": "⬅️ Owner Panel", "callback_data": "adm:panel"}])
+    edit_or_send(chat_id, "📋 My APIs (tap one to manage)" if len(rows) > 2 else "📋 No APIs yet.",
+         reply_markup={"inline_keyboard": rows}, message_id=message_id)
+
+def send_api_detail(chat_id, name, message_id=None):
+    a = apis.find_one({"name": name})
+    if not a:
+        return edit_or_send(chat_id, "❌ API not found.", message_id=message_id)
+    edit_or_send(chat_id,
+         f"🔌 {a['name']}\n"
+         f"Model: {a['model']}\n"
+         f"Base URL: {a['base_url']}\n"
+         f"Key: {mask_key(a['api_key'])}\n"
+         f"Priority: {a['priority']}  •  {'🟢 Enabled' if a['enabled'] else '🔴 Disabled'}",
+         reply_markup={"inline_keyboard": [
+             [{"text": "🧪 Test", "callback_data": f"adm:test:{name}"},
+              {"text": "🤖 Change Model", "callback_data": f"adm:models:{name}"}],
+             [{"text": "⬆️ Priority Up", "callback_data": f"adm:up:{name}"},
+              {"text": "⬇️ Priority Down", "callback_data": f"adm:down:{name}"}],
+             [{"text": "🔴 Disable" if a["enabled"] else "🟢 Enable",
+               "callback_data": f"adm:toggle:{name}"},
+              {"text": "🗑 Delete", "callback_data": f"adm:del:{name}"}],
+             [{"text": "⬅️ My APIs", "callback_data": "adm:list"}],
+         ]}, message_id=message_id)
+
+MODELS_PER_PAGE = 8
+
+def send_model_picker(chat_id, user_id, page=0, message_id=None):
+    st = get_state(user_id)
+    models = st.get("models", [])
+    pages = max(1, (len(models) + MODELS_PER_PAGE - 1) // MODELS_PER_PAGE)
+    page = min(max(page, 0), pages - 1)
+    set_state(user_id, page=page)
+    rows = [[{"text": m[:55], "callback_data": f"adm:model:{i}"}]
+            for i, m in enumerate(models[page * MODELS_PER_PAGE:(page + 1) * MODELS_PER_PAGE],
+                                  start=page * MODELS_PER_PAGE)]
+    nav = []
+    if page > 0:
+        nav.append({"text": "⬅️ Prev", "callback_data": f"adm:page:{page - 1}"})
+    if page < pages - 1:
+        nav.append({"text": "Next ➡️", "callback_data": f"adm:page:{page + 1}"})
+    if nav:
+        rows.append(nav)
+    rows.append([{"text": "✍️ Type model name manually", "callback_data": "adm:manualmodel"}])
+    rows.append([{"text": "❌ Cancel", "callback_data": "adm:cancel"}])
+    edit_or_send(chat_id,
+         f"🤖 Select model for '{st.get('name')}'\n{len(models)} models fetched • page {page + 1}/{pages}\n"
+         "Selected model will be test-called before saving.",
+         reply_markup={"inline_keyboard": rows}, message_id=message_id)
+
+def finish_model_choice(chat_id, user_id, model, message_id=None):
+    """Test the chosen model, then save (add flow) or update (change flow)."""
+    st = get_state(user_id)
+    if not st:
+        return edit_or_send(chat_id, "❌ Session expired. Start again from /admin", message_id=message_id)
+    edit_or_send(chat_id, f"🧪 Testing '{model}' on {st['name']}…", message_id=message_id)
+    ok, detail = test_api(st["base_url"], st["api_key"], model)
+    if not ok:
+        return edit_or_send(chat_id,
+                    f"❌ Test failed for '{model}':\n{detail}\n\nPick another model or cancel.",
+                    reply_markup={"inline_keyboard": [
+                        [{"text": "🤖 Select another model", "callback_data": "adm:page:0"}],
+                        [{"text": "✍️ Type model name manually", "callback_data": "adm:manualmodel"}],
+                        [{"text": "❌ Cancel", "callback_data": "adm:cancel"}],
+                    ]})
+    if st.get("mode") == "change":
+        apis.update_one({"name": st["name"]}, {"$set": {"model": model}})
+        clear_state(user_id)
+        return send_api_detail(chat_id, st["name"], message_id=message_id)
+    last = apis.find_one(sort=[("priority", -1)])
+    prio = (last["priority"] + 1) if last else 1
+    apis.insert_one({"name": st["name"], "base_url": st["base_url"],
+                     "api_key": st["api_key"], "model": model,
+                     "priority": prio, "enabled": True})
+    clear_state(user_id)
+    send_api_list(chat_id, message_id=message_id)
+
+def send_sysprompt(chat_id, message_id=None):
+    cur = get_system_prompt()
+    preview = cur if len(cur) <= 1500 else cur[:1500] + f"\n… ({len(cur)} chars total)"
+    edit_or_send(chat_id, f"📝 System Prompt\n\n{preview}",
+        reply_markup={"inline_keyboard": [
+            [{"text": "✏️ Change Prompt", "callback_data": "adm:syschange"}],
+            [{"text": "♻️ Reset Default", "callback_data": "adm:sysreset"}],
+            [{"text": "⬅️ Owner Panel", "callback_data": "adm:panel"}]]},
+        message_id=message_id)
+
+def start_add_flow(chat_id, user_id, message_id=None):
+    clear_state(user_id)
+    set_state(user_id, step="name", mode="add")
+    edit_or_send(chat_id,
+         "➕ Add API Provider (1/4)\n\nSend a name for this API.\n"
+         "Examples: cohere1, cohere2, openrouter, sensenova\n"
+         "Letters, numbers, - and _ only. /cancel to stop.", message_id=message_id)
+
+def handle_admin_text(msg):
+    """Owner add/change flow. Returns True if the message was consumed."""
+    chat_id = msg["chat"]["id"]
+    user_id = msg["from"]["id"]
+    text = (msg.get("text") or "").strip()
+    st = get_state(user_id)
+    if not st or text.startswith("/"):
+        return False
+    step = st.get("step")
+    if step == "freelimit":
+        if not text.isdigit():
+            send(chat_id, "❌ Sirf number bhejo:"); return True
+        set_cfg("free_limit", int(text)); clear_state(user_id)
+        send(chat_id, f"✅ Free limit set: {text} prompts"); send_admin_panel(chat_id); return True
+    if step == "channel":
+        ch = text if text.startswith("@") else "@" + text
+        set_cfg("channel", ch); clear_state(user_id)
+        send(chat_id, f"✅ Channel set: {ch}\nBot ko us channel me admin karna mat bhoolna.")
+        send_admin_panel(chat_id); return True
+    if step == "sysprompt":
+        if len(text) < 5:
+            send(chat_id, "❌ Prompt bahut chhota hai. Dobara bhejo ya /cancel:")
+            return True
+        set_system_prompt(text)
+        clear_state(user_id)
+        send(chat_id, f"✅ System prompt updated ({len(text)} chars). Ab se bot isi prompt par chalega.")
+        send_sysprompt(chat_id)
+        return True
+    if step == "name":
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,30}", text):
+            send(chat_id, "❌ Name me sirf letters, numbers, - aur _ chalenge (max 30). Dobara bhejo:")
+            return True
+        if apis.find_one({"name": text}):
+            send(chat_id, f"❌ '{text}' naam ki API pehle se hai. Dusra naam bhejo, jaise {text}2:")
+            return True
+        set_state(user_id, step="base_url", name=text)
+        send(chat_id,
+             "➕ Add API Provider (2/4)\n\nSend the Base URL (OpenAI-compatible).\n"
+             "Examples:\n• Cohere: https://api.cohere.ai/compatibility/v1\n"
+             "• OpenRouter: https://openrouter.ai/api/v1\n"
+             "• OpenAI: https://api.openai.com/v1")
+        return True
+    if step == "base_url":
+        base = normalize_base(text)
+        if not base.startswith(("http://", "https://")):
+            send(chat_id, "❌ Base URL https:// se shuru hona chahiye. Dobara bhejo:")
+            return True
+        set_state(user_id, step="api_key", base_url=base)
+        send(chat_id,
+             "➕ Add API Provider (3/4)\n\nSend the API key.\n"
+             "🔒 Your key message will be deleted from chat right after I receive it.")
+        return True
+    if step == "api_key":
+        tg("deleteMessage", chat_id=chat_id, message_id=msg["message_id"])
+        set_state(user_id, step="model", api_key=text)
+        send(chat_id, "🔍 Fetching models from provider…")
+        models, err = fetch_models(st["base_url"], text)
+        if models:
+            set_state(user_id, models=models, page=0)
+            send_model_picker(chat_id, user_id, 0)
+        else:
+            set_state(user_id, step="manual_model", models=[])
+            send(chat_id,
+                 f"⚠️ Models fetch nahi hue: {err}\n\n"
+                 "➕ Add API Provider (4/4)\nModel ka exact naam type karke bhejo, "
+                 "main test karke save karunga.")
+        return True
+    if step == "manual_model":
+        finish_model_choice(chat_id, user_id, text)
+        return True
+    return False
+
+def admin_cmd(chat_id, text):
+    parts = text.split(maxsplit=1)
+    cmd = parts[0].lower()
+    arg = parts[1] if len(parts) > 1 else ""
+    if cmd == "/addapi":
+        try:
+            name, base_url, api_key, model = [x.strip() for x in arg.split("|")]
+        except ValueError:
+            return send(chat_id, "Format:\n/addapi name|base_url|api_key|model\nExample:\n/addapi cohere|https://api.cohere.ai/compatibility/v1|KEY|command-a-plus-05-2026")
+        last = apis.find_one(sort=[("priority", -1)])
+        prio = (last["priority"] + 1) if last else 1
+        apis.update_one({"name": name}, {"$set": {
+            "name": name, "base_url": normalize_base(base_url), "api_key": api_key,
+            "model": model, "priority": prio, "enabled": True}}, upsert=True)
+        send(chat_id, f"✅ API '{name}' saved (priority {prio}, model {model})")
+    elif cmd == "/listapi":
+        send_api_list(chat_id)
+    elif cmd == "/delapi":
+        r = apis.delete_one({"name": arg.strip()})
+        send(chat_id, "🗑 Deleted" if r.deleted_count else "Not found")
+    elif cmd in ("/onapi", "/offapi"):
+        r = apis.update_one({"name": arg.strip()}, {"$set": {"enabled": cmd == "/onapi"}})
+        send(chat_id, "✅ Done" if r.matched_count else "Not found")
+    elif cmd == "/stats":
+        send(chat_id, f"Users: {users.count_documents({})}\nMessages: {history.count_documents({})}\nAPIs: {apis.count_documents({})}")
+    elif cmd == "/broadcast":
+        n = 0
+        for u in users.find():
+            send(u["user_id"], arg); n += 1
+        send(chat_id, f"📢 Sent to {n} users")
+    elif cmd == "/cancel":
+        clear_state(ADMIN_ID)
+        send(chat_id, "❌ Cancelled.")
+    elif cmd == "/admin":
+        send_admin_panel(chat_id)
+    elif cmd == "/sysprompt":
+        send_sysprompt(chat_id)
+    elif cmd in ("/ban", "/unban"):
+        try: uid = int(arg.strip())
+        except ValueError: return send(chat_id, f"Format: {cmd} USER_ID")
+        users.update_one({"user_id": uid}, {"$set": {"banned": cmd == "/ban"}}, upsert=True)
+        send(chat_id, f"{'🚫 Banned' if cmd=='/ban' else '✅ Unbanned'} {uid}")
+    elif cmd == "/users":
+        lines = [f"👥 Total users: {users.count_documents({})}"]
+        for u in users.find().sort("prompt_count", -1).limit(30):
+            lines.append(f"{'🚫' if u.get('banned') else '•'} {u.get('name','')} @{u.get('username','')} id={u['user_id']} prompts={u.get('prompt_count',0)}")
+        send(chat_id, "\n".join(lines))
+    elif cmd == "/maintenance":
+        cur = bool(cfg("maintenance", False)); set_cfg("maintenance", not cur)
+        send(chat_id, f"🔧 Maintenance {'ON' if not cur else 'OFF'}")
+    elif cmd == "/clearall":
+        n = history.delete_many({}).deleted_count
+        send(chat_id, f"🧹 All chats cleared. {n} messages deleted.")
+
+def cfg(key, default=None):
+    c = config.find_one({"_id": key}) or {}
+    return c.get("value", default)
+def set_cfg(key, value):
+    config.update_one({"_id": key}, {"$set": {"value": value}}, upsert=True)
+CHANNEL = "@rkgamersbgmi"
+FREE_PROMPTS = 5
+def free_limit(): return int(cfg("free_limit", FREE_PROMPTS))
+def channel_name(): return cfg("channel", CHANNEL)
+
+def is_member(user_id):
+    try:
+        r = tg("getChatMember", chat_id=channel_name(), user_id=user_id)
+        return r.get("result", {}).get("status") in ("member", "administrator", "creator")
+    except Exception:
+        return False
+
+
+STRINGS = {
+ "en": {
+  "welcome": "👋 **Welcome, {name}!**\n\n🤖 **Uncensored AI** — your personal AI assistant, right here on Telegram.\n\n✨ **What I can do:**\n• 💬 Answer any question — English, Hindi or Hinglish\n• 🧠 Remember our conversation\n• 📷 Send a photo, I'll look and tell you\n• 📄 Send a file (.txt), I'll summarize it\n• ⚡ Streaming replies — watch the answer type out\n\n🎁 Your first **{limit} prompts are completely free**. After that, join our channel for unlimited chat.\n\n👇 Just type your question and send it!",
+  "help": "❓ **Help — Uncensored AI**\n\n💬 **Chat:** Just type a message, AI will reply.\n📷 **Photo:** Send a photo, write your question in the caption.\n📄 **File:** Send a .txt/.md file to get a summary.\n🔍 **Inline:** Type `@aihackurbot question` in any chat.\n\n⌨️ **Commands:**\n/start — Welcome menu\n/settings — Reply language (English/Hindi/Hinglish/Auto)\n/me — Your profile and free limit\n/export — Download chat history\n/reset — Clear chat history\n/help — This help\n\n🎁 **Free limit:** {limit} prompts, then join {channel} for unlimited chat.\n🔄 Every answer has Regenerate and Copy buttons.",
+  "join": "🔒 Your free limit is over ({limit} prompts).\n\nTo continue the conversation, join our channel:\n📢 {channel}\n\nAfter joining, tap the ✅ I Joined button.",
+  "joined_ok": "✅ Welcome! You can chat unlimited now. Send your message 👇",
+  "chat_start": "💬 **Let's get started!**\n\nType your question and send it — I'll reply right away. 👇",
+  "banned": "🚫 You are banned from using this bot.",
+  "maintenance": "🔧 The bot is under maintenance, please try again in a little while.",
+  "flood": "⏳ Slow down, wait 2 seconds and send again.",
+  "cleared": "🧹 History cleared",
+  "empty_hist": "📭 Your history is empty.",
+  "photo_fail": "⚠️ Couldn't understand the photo — the current model may not support vision.",
+  "file_type": "📄 Only .txt / .md files are supported.",
+  "file_big": "📄 File is too large (max 200KB).",
+  "member": "✅ Channel member — unlimited chat",
+  "free_used": "🎁 Free prompts: {used}/{limit} used",
+ },
+ "hi": {
+  "welcome": "👋 **स्वागत है, {name}!**\n\n🤖 **Uncensored AI** — आपका पर्सनल AI असिस्टेंट, सीधे Telegram पर।\n\n✨ **मैं क्या कर सकता हूँ:**\n• 💬 किसी भी सवाल का जवाब — English, Hindi या Hinglish\n• 🧠 हमारी बातचीत याद रखता हूँ\n• 📷 फोटो भेजो, देखकर बताऊँगा\n• 📄 फाइल (.txt) भेजो, सारांश दूँगा\n• ⚡ स्ट्रीमिंग जवाब — जवाब टाइप होते हुए दिखेगा\n\n🎁 आपके पहले **{limit} प्रॉम्प्ट बिल्कुल मुफ़्त** हैं। उसके बाद चैनल जॉइन करके असीमित चैट करो।\n\n👇 बस अपना सवाल लिखकर भेज दो!",
+  "help": "❓ **मदद — Uncensored AI**\n\n💬 **चैट:** बस मैसेज लिखो, AI जवाब देगा।\n📷 **फोटो:** फोटो भेजो, कैप्शन में सवाल लिख सकते हो।\n📄 **फाइल:** .txt/.md फाइल भेजो, सारांश मिलेगा।\n🔍 **इनलाइन:** किसी भी चैट में `@aihackurbot सवाल` लिखो।\n\n⌨️ **कमांड:**\n/start — स्वागत मेनू\n/settings — जवाब की भाषा\n/me — आपकी प्रोफ़ाइल और मुफ़्त सीमा\n/export — चैट हिस्ट्री डाउनलोड\n/reset — चैट हिस्ट्री साफ़ करें\n/help — यह मदद\n\n🎁 **मुफ़्त सीमा:** {limit} प्रॉम्प्ट, फिर {channel} जॉइन करके असीमित चैट।",
+  "join": "🔒 आपकी मुफ़्त सीमा खत्म हो गई ({limit} प्रॉम्प्ट)।\n\nबातचीत जारी रखने के लिए हमारा चैनल जॉइन करो:\n📢 {channel}\n\nजॉइन करने के बाद ✅ I Joined बटन दबाओ।",
+  "joined_ok": "✅ स्वागत है! अब असीमित चैट कर सकते हो। मैसेज भेजो 👇",
+  "chat_start": "💬 **चलिए शुरू करते हैं!**\n\nअपना सवाल लिखकर भेजो — मैं तुरंत जवाब दूँगा। 👇",
+  "banned": "🚫 आपको इस बॉट के उपयोग से प्रतिबंधित किया गया है।",
+  "maintenance": "🔧 बॉट रखरखाव में है, थोड़ी देर बाद फिर कोशिश करो।",
+  "flood": "⏳ थोड़ा धीरे करो, 2 सेकंड रुककर भेजो।",
+  "cleared": "🧹 हिस्ट्री साफ़ हो गई",
+  "empty_hist": "📭 आपकी हिस्ट्री खाली है।",
+  "photo_fail": "⚠️ फोटो समझ नहीं आया — वर्तमान मॉडल विज़न सपोर्ट नहीं करता होगा।",
+  "file_type": "📄 केवल .txt / .md फाइल भेज सकते हो।",
+  "file_big": "📄 फाइल बहुत बड़ी है (अधिकतम 200KB)।",
+  "member": "✅ चैनल सदस्य — असीमित चैट",
+  "free_used": "🎁 मुफ़्त प्रॉम्प्ट: {used}/{limit} उपयोग हुए",
+ },
+ "hinglish": {
+  "welcome": "👋 **Welcome, {name}!**\n\n🤖 **Uncensored AI** — tumhara personal AI assistant, seedha Telegram par.\n\n✨ **Kya kar sakta hoon:**\n• 💬 Kisi bhi sawal ka jawab — English, Hindi ya Hinglish\n• 🧠 Tumhari baat-cheet yaad rakhta hoon\n• 📷 Photo bhejo, dekh kar bataunga\n• 📄 File (.txt) bhejo, summary dunga\n• ⚡ Streaming reply — jawab type hote hue dikhega\n\n🎁 Pehle **{limit} prompts bilkul free** hain. Uske baad channel join karke unlimited chat karo.\n\n👇 Bas apna sawal likh kar bhej do!",
+  "help": "❓ **Help — Uncensored AI**\n\n💬 **Chat:** Bas message likho, AI jawab dega.\n📷 **Photo:** Photo bhejo, caption me sawal likh sakte ho.\n📄 **File:** .txt/.md file bhejo, summary milega.\n🔍 **Inline:** Kisi bhi chat me `@aihackurbot sawal` likho.\n\n⌨️ **Commands:**\n/start — Welcome menu\n/settings — Reply language\n/me — Apni profile aur free limit\n/export — Chat history download\n/reset — Chat history clear\n/help — Ye help\n\n🎁 **Free limit:** {limit} prompts, phir {channel} join karke unlimited.",
+  "join": "🔒 Free limit khatam ho gayi ({limit} prompts).\n\nConversation continue rakhne ke liye hamara channel join karo:\n📢 {channel}\n\nJoin karne ke baad ✅ I Joined button dabao.",
+  "joined_ok": "✅ Welcome! Ab unlimited chat kar sakte ho. Message bhejo 👇",
+  "chat_start": "💬 **Chalo shuru karte hain!**\n\nApna sawal likh kar bhej do — main turant jawab dunga. 👇",
+  "banned": "🚫 Tum is bot se banned ho.",
+  "maintenance": "🔧 Bot maintenance me hai, thodi der baad try karo.",
+  "flood": "⏳ Thoda slow karo, 2 second ruk kar bhejo.",
+  "cleared": "🧹 History clear ho gayi",
+  "empty_hist": "📭 History khali hai.",
+  "photo_fail": "⚠️ Photo samajh nahi aaya — current model vision support nahi karta hoga.",
+  "file_type": "📄 Sirf .txt / .md file bhej sakte ho.",
+  "file_big": "📄 File bahut badi hai (max 200KB).",
+  "member": "✅ Channel member — unlimited chat",
+  "free_used": "🎁 Free prompts: {used}/{limit} use hue",
+ },
+}
+def tr(user_id, key, **kw):
+    lang = user_lang(user_id)
+    if lang not in STRINGS:
+        lang = "en"
+    return STRINGS[lang][key].format(**kw)
+
+def send_join(chat_id, user_id=None):
+    send(chat_id, tr(user_id, "join", limit=free_limit(), channel=channel_name()),
+        reply_markup={"inline_keyboard": [
+            [{"text": "📢 Join Channel", "url": "https://t.me/" + channel_name().lstrip("@"), "style": "primary"}],
+            [{"text": "✅ I Joined", "callback_data": "joined", "style": "success"}]]})
+
+def handle_my_chat_member(upd):
+    chat = upd.get("chat", {})
+    chat_id = chat.get("id")
+    adder = upd.get("from", {}).get("id")
+    status = upd.get("new_chat_member", {}).get("status")
+    if status in ("member", "administrator"):
+        if adder == ADMIN_ID:
+            allowed_chats.update_one({"chat_id": chat_id},
+                {"$set": {"chat_id": chat_id, "title": chat.get("title", ""),
+                          "type": chat.get("type", "")}}, upsert=True)
+            send(chat_id, "✅ Added by the owner — I am active in this group. Mention @aihackurbot or reply to my message to talk.")
+        else:
+            tg("leaveChat", chat_id=chat_id)
+    elif status in ("left", "kicked"):
+        allowed_chats.delete_one({"chat_id": chat_id})
+
+def send_help(chat_id, user_id, message_id=None):
+    text = tr(user_id, "help", limit=free_limit(), channel=channel_name())
+    rows = [[{"text": "💬 Start Chatting", "callback_data": "chat"},
+             {"text": "⚙️ Settings", "callback_data": "settings"}]]
+    if user_id == ADMIN_ID:
+        rows.append([{"text": "👑 Admin Panel", "callback_data": "adm:panel", "style": "success"}])
+    edit_or_send(chat_id, text, reply_markup={"inline_keyboard": rows}, message_id=message_id)
+
+def handle(msg):
+    chat_id = msg["chat"]["id"]
+    if msg["chat"].get("type") in ("group", "supergroup", "channel"):
+        if not allowed_chats.find_one({"chat_id": chat_id}):
+            return
+        text0 = (msg.get("text") or "")
+        replied = (msg.get("reply_to_message") or {}).get("from", {})
+        if "@aihackurbot" not in text0.lower() and not replied.get("is_bot"):
+            return
+        msg = dict(msg)
+        msg["text"] = re.sub(r"@aihackurbot", "", text0, flags=re.I).strip()
+    user = msg.get("from", {})
+    user_id = user.get("id")
+    text = (msg.get("text") or "").strip()
+    if msg.get("document") and user_id == ADMIN_ID:
+        st = get_state(user_id)
+        if st.get("step") == "sysprompt":
+            doc = msg["document"]
+            if not doc.get("file_name", "").lower().endswith(".txt"):
+                send(chat_id, "❌ Sirf .txt file bhejo system prompt ke liye.")
+                return
+            try:
+                f = tg("getFile", file_id=doc["file_id"])["result"]
+                content = requests.get(
+                    f"https://api.telegram.org/file/bot{BOT_TOKEN}/{f['file_path']}",
+                    timeout=30).text.strip()
+                if len(content) < 5:
+                    raise ValueError("empty file")
+                set_system_prompt(content)
+                clear_state(user_id)
+                send(chat_id, f"✅ System prompt .txt file se updated ({len(content)} chars).")
+                send_sysprompt(chat_id)
+            except Exception as e:
+                send(chat_id, f"❌ File read nahi hui: {str(e)[:200]}")
+            return
+    if msg.get("photo") and user_id:
+        caption = (msg.get("caption") or "Is photo me kya hai? Detail me batao.").strip()
+        if user_id != ADMIN_ID:
+            u = users.find_one({"user_id": user_id}) or {}
+            if u.get("banned"):
+                return send(chat_id, tr(user_id, "banned"))
+            if u.get("prompt_count", 0) >= free_limit() and not is_member(user_id):
+                return send_join(chat_id, user_id)
+            users.update_one({"user_id": user_id}, {"$inc": {"prompt_count": 1}})
+        tg("sendChatAction", chat_id=chat_id, action="typing")
+        try:
+            f = tg("getFile", file_id=msg["photo"][-1]["file_id"])["result"]
+            img = requests.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{f['file_path']}", timeout=30).content
+            import base64
+            b64 = base64.b64encode(img).decode()
+            msgs = [{"role": "system", "content": system_prompt(user_lang(user_id))},
+                    {"role": "user", "content": [
+                        {"type": "text", "text": caption},
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}]}]
+            done = False
+            for api in apis.find({"enabled": True}).sort("priority", 1):
+                try:
+                    r = requests.post(api["base_url"].rstrip("/") + "/chat/completions",
+                        headers={"Authorization": f"Bearer {api['api_key']}"},
+                        json={"model": api["model"], "messages": msgs, "max_tokens": 1500}, timeout=120)
+                    reply = r.json()["choices"][0]["message"]["content"].strip()
+                    if reply:
+                        send(chat_id, reply); done = True; break
+                except Exception:
+                    continue
+            if not done:
+                send(chat_id, tr(user_id, "photo_fail"))
+        except Exception as e:
+            send(chat_id, f"⚠️ Photo error: {str(e)[:150]}")
+        return
+    if msg.get("document") and user_id and user_id != ADMIN_ID:
+        doc = msg["document"]
+        if not doc.get("file_name", "").lower().endswith((".txt", ".md")):
+            return send(chat_id, tr(user_id, "file_type"))
+        if doc.get("file_size", 0) > 200000:
+            return send(chat_id, tr(user_id, "file_big"))
+        u = users.find_one({"user_id": user_id}) or {}
+        if u.get("prompt_count", 0) >= free_limit() and not is_member(user_id):
+            return send_join(chat_id, user_id)
+        users.update_one({"user_id": user_id}, {"$inc": {"prompt_count": 1}})
+        tg("sendChatAction", chat_id=chat_id, action="typing")
+        try:
+            f = tg("getFile", file_id=doc["file_id"])["result"]
+            content = requests.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{f['file_path']}", timeout=30).text[:12000]
+            q = (msg.get("caption") or "Is file ka summary do aur main points batao.").strip()
+            send(chat_id, ai_reply(user_id, f"{q}\n\n--- FILE ---\n{content}"))
+        except Exception as e:
+            send(chat_id, f"⚠️ File error: {str(e)[:150]}")
+        return
+    if not text:
+        return
+    users.update_one({"user_id": user_id},
+        {"$set": {"user_id": user_id, "name": user.get("first_name", ""),
+                  "username": user.get("username", "")}}, upsert=True)
+    if text.startswith("/start"):
+        name = user.get("first_name", "friend")
+        rows = [[{"text": "💬 Start Chatting", "callback_data": "chat"},
+                 {"text": "❓ Help", "callback_data": "help"}],
+                [{"text": "⚙️ Settings", "callback_data": "settings"},
+                 {"text": "👤 My Profile", "callback_data": "me"}],
+                [{"text": "📢 Join Channel", "url": "https://t.me/" + channel_name().lstrip("@"), "style": "primary"}]]
+        if user_id == ADMIN_ID:
+            rows.append([{"text": "👑 Admin Panel", "callback_data": "adm:panel", "style": "success"}])
+        send(chat_id, "🤖", reply_markup={"remove_keyboard": True})
+        return send(chat_id, tr(user_id, "welcome", name=name, limit=free_limit()),
+                    reply_markup={"inline_keyboard": rows})
+    if text.startswith("/help"):
+        return send_help(chat_id, user_id)
+    if text.startswith(("/settings", "/language", "/lang")):
+        return send_settings(chat_id, user_id)
+    if text.startswith("/me"):
+        u = users.find_one({"user_id": user_id}) or {}
+        member = "✅ Channel member (unlimited)" if user_id == ADMIN_ID or is_member(user_id) else f"🎁 Free prompts used: {u.get('prompt_count',0)}/{free_limit()}"
+        return send(chat_id, f"👤 {u.get('name','')}\nID: {user_id}\n🌐 Language: {LANGUAGES.get(user_lang(user_id),('English',))[0]}\n{member}\n💬 Saved messages: {history.count_documents({'user_id': user_id})}")
+    if text.startswith("/export"):
+        hist = list(history.find({"user_id": user_id}).sort("ts", 1))
+        if not hist:
+            return send(chat_id, tr(user_id, "empty_hist"))
+        data = "\n\n".join(f"{'You' if h['role']=='user' else 'AI'}: {h['content']}" for h in hist)
+        import io
+        requests.post(f"{TG}/sendDocument", data={"chat_id": chat_id, "caption": "📄 Tumhari chat history"},
+            files={"document": ("chat-history.txt", io.BytesIO(data.encode()), "text/plain")}, timeout=30)
+        return
+    if text.startswith("/reset"):
+        history.delete_many({"user_id": user_id})
+        return send(chat_id, tr(user_id, "cleared"))
+    if text.startswith("/") and user_id == ADMIN_ID:
+        return admin_cmd(chat_id, text)
+    if user_id == ADMIN_ID and handle_admin_text(msg):
+        return
+    if user_id != ADMIN_ID:
+        u = users.find_one({"user_id": user_id}) or {}
+        if u.get("banned"):
+            return send(chat_id, tr(user_id, "banned"))
+        if cfg("maintenance", False):
+            return send(chat_id, tr(user_id, "maintenance"))
+        now = time.time()
+        if now - u.get("last_ts", 0) < 2:
+            return send(chat_id, tr(user_id, "flood"))
+        users.update_one({"user_id": user_id}, {"$set": {"last_ts": now}})
+        count = u.get("prompt_count", 0)
+        if count >= free_limit() and not is_member(user_id):
+            return send_join(chat_id, user_id)
+        users.update_one({"user_id": user_id}, {"$inc": {"prompt_count": 1}})
+    tg("setMessageReaction", chat_id=chat_id, message_id=msg["message_id"],
+       reaction=[{"type": "emoji", "emoji": "👀"}])
+    tg("sendChatAction", chat_id=chat_id, action="typing")
+    if not ai_stream(chat_id, user_id, text):
+        send(chat_id, ai_reply(user_id, text))
+
+def handle_callback(cb):
+    data = cb.get("data", "")
+    if data == "regen":
+        uid = cb.get("from", {}).get("id")
+        cid = cb["message"]["chat"]["id"]
+        tg("answerCallbackQuery", callback_query_id=cb["id"], text="🔄 Regenerating...")
+        u = users.find_one({"user_id": uid}) or {}
+        last = u.get("last_prompt")
+        if last and (uid == ADMIN_ID or is_member(uid) or u.get("prompt_count", 0) <= free_limit()):
+            if not ai_stream(cid, uid, last):
+                send(cid, ai_reply(uid, last))
+        return
+    if data == "joined":
+        tg("answerCallbackQuery", callback_query_id=cb["id"])
+        uid = cb.get("from", {}).get("id")
+        cid = cb["message"]["chat"]["id"]
+        if is_member(uid):
+            send(cid, tr(uid, "joined_ok"))
+        else:
+            send_join(cid, uid)
+        return
+    user_id = cb.get("from", {}).get("id")
+    msg = cb.get("message", {})
+    chat_id = msg.get("chat", {}).get("id")
+    mid = msg.get("message_id")
+    if data == "help":
+        tg("answerCallbackQuery", callback_query_id=cb["id"])
+        return send_help(chat_id, user_id, message_id=mid)
+    if data == "chat":
+        tg("answerCallbackQuery", callback_query_id=cb["id"])
+        return edit_or_send(chat_id, tr(user_id, "chat_start"),
+            message_id=mid)
+    if data == "me":
+        tg("answerCallbackQuery", callback_query_id=cb["id"])
+        u = users.find_one({"user_id": user_id}) or {}
+        member = "✅ Channel member — unlimited chat" if user_id == ADMIN_ID or is_member(user_id) else f"🎁 Free prompts: {u.get('prompt_count',0)}/{free_limit()} use hue"
+        return edit_or_send(chat_id,
+            f"👤 **My Profile**\n\n"
+            f"• Naam: {u.get('name','')}\n• ID: `{user_id}`\n"
+            f"• 🌐 Language: {LANGUAGES.get(user_lang(user_id),('English',))[0]}\n"
+            f"• {member}\n"
+            f"• 💬 Saved messages: {history.count_documents({'user_id': user_id})}",
+            reply_markup={"inline_keyboard":[[{"text":"⚙️ Settings","callback_data":"settings"},
+                                              {"text":"❓ Help","callback_data":"help"}]]},
+            message_id=mid)
+    if data == "settings":
+        tg("answerCallbackQuery", callback_query_id=cb["id"])
+        return send_settings(chat_id, user_id, message_id=mid)
+    if data.startswith("lang:"):
+        code = data.split(":", 1)[1]
+        if code not in LANGUAGES:
+            return tg("answerCallbackQuery", callback_query_id=cb["id"], text="Unknown language")
+        users.update_one({"user_id": user_id},
+                         {"$set": {"user_id": user_id, "lang": code}}, upsert=True)
+        label = LANGUAGES[code][0]
+        tg("answerCallbackQuery", callback_query_id=cb["id"], text=f"Language set to {label}")
+        tg("editMessageText", chat_id=chat_id, message_id=msg.get("message_id"),
+           text=f"⚙️ Settings\n\n🌐 Language: {label}\n\n"
+                "Choose your reply language below. It applies to all your chats with this bot.",
+           reply_markup=settings_markup(code))
+    if data.startswith("adm:"):
+        if user_id != ADMIN_ID:
+            return tg("answerCallbackQuery", callback_query_id=cb["id"],
+                      text="🔒 Owner only", show_alert=True)
+        tg("answerCallbackQuery", callback_query_id=cb["id"])
+        parts = data.split(":", 2)
+        action = parts[1]
+        arg = parts[2] if len(parts) > 2 else ""
+        if action == "panel":
+            send_admin_panel(chat_id, message_id=mid)
+        elif action == "add":
+            start_add_flow(chat_id, user_id, message_id=mid)
+        elif action == "list":
+            send_api_list(chat_id, message_id=mid)
+        elif action == "clearall":
+            edit_or_send(chat_id,
+                f"🧹 Sab users ki chat history delete kar dun?\nMessages: {history.count_documents({})}\nYe wapas nahi aayega.",
+                reply_markup={"inline_keyboard": [[
+                    {"text": "✅ Yes, clear all", "callback_data": "adm:clearallok"},
+                    {"text": "❌ No", "callback_data": "adm:panel"}]]},
+                message_id=mid)
+        elif action == "clearallok":
+            n = history.delete_many({}).deleted_count
+            edit_or_send(chat_id, f"🧹 All chats cleared. {n} messages deleted.",
+                reply_markup={"inline_keyboard":[[{"text":"⬅️ Owner Panel","callback_data":"adm:panel"}]]},
+                message_id=mid)
+        elif action == "users":
+            lines = ["👥 Users (latest 30)\n"]
+            for u in users.find().sort("prompt_count", -1).limit(30):
+                lines.append(f"{'🚫' if u.get('banned') else '•'} {u.get('name','')} @{u.get('username','')} id={u['user_id']} prompts={u.get('prompt_count',0)}")
+            lines.append("\n/ban USER_ID  •  /unban USER_ID")
+            edit_or_send(chat_id, "\n".join(lines),
+                reply_markup={"inline_keyboard":[[{"text":"⬅️ Owner Panel","callback_data":"adm:panel"}]]},
+                message_id=mid)
+        elif action == "maint":
+            cur = bool(cfg("maintenance", False))
+            set_cfg("maintenance", not cur)
+            edit_or_send(chat_id, f"🔧 Maintenance mode: {'ON — users ko reply band' if not cur else 'OFF — bot normal'}",
+                reply_markup={"inline_keyboard":[[{"text":"⬅️ Owner Panel","callback_data":"adm:panel"}]]},
+                message_id=mid)
+        elif action == "freelimit":
+            set_state(user_id, step="freelimit")
+            edit_or_send(chat_id, f"🎁 Current free limit: {free_limit()} prompts\nNaya number bhejo (0 = pehle prompt se join mangega):",
+                message_id=mid)
+        elif action == "channel":
+            set_state(user_id, step="channel")
+            edit_or_send(chat_id, f"📢 Current channel: {channel_name()}\nNaya channel username bhejo, jaise @rkgamersbgmi",
+                message_id=mid)
+        elif action == "sysprompt":
+            send_sysprompt(chat_id, message_id=mid)
+        elif action == "syschange":
+            clear_state(user_id)
+            set_state(user_id, step="sysprompt")
+            edit_or_send(chat_id,
+                "✏️ Naya system prompt bhejo:\n\n"
+                "• Direct text message me likh kar, ya\n"
+                "• .txt file attach karke\n\n"
+                "/cancel to stop.",
+                reply_markup={"inline_keyboard":[[{"text":"❌ Cancel","callback_data":"adm:sysprompt"}]]},
+                message_id=mid)
+        elif action == "sysreset":
+            config.delete_one({"_id": "system_prompt"})
+            send_sysprompt(chat_id, message_id=mid)
+        elif action == "stats":
+            edit_or_send(chat_id, f"📊 Stats\nUsers: {users.count_documents({})}\n"
+                          f"Messages: {history.count_documents({})}\n"
+                          f"APIs: {apis.count_documents({})}",
+                          reply_markup={"inline_keyboard":[[{"text":"⬅️ Owner Panel","callback_data":"adm:panel"}]]},
+                          message_id=mid)
+        elif action == "cancel":
+            clear_state(user_id)
+            send_admin_panel(chat_id, message_id=mid)
+        elif action == "api":
+            send_api_detail(chat_id, arg, message_id=mid)
+        elif action == "test":
+            a = apis.find_one({"name": arg})
+            if a:
+                edit_or_send(chat_id, f"🧪 Testing {arg} ({a['model']})…", message_id=mid)
+                ok, detail = test_api(a["base_url"], a["api_key"], a["model"])
+                edit_or_send(chat_id, f"{'✅ Test passed' if ok else '❌ Test failed'}: {arg}\n{detail}",
+                             reply_markup={"inline_keyboard":[[{"text":"⬅️ Back","callback_data":f"adm:api:{arg}"}]]},
+                             message_id=mid)
+        elif action == "models":
+            a = apis.find_one({"name": arg})
+            if a:
+                clear_state(user_id)
+                set_state(user_id, step="model", mode="change", name=arg,
+                          base_url=a["base_url"], api_key=a["api_key"])
+                edit_or_send(chat_id, f"🔍 Fetching models from {arg}…", message_id=mid)
+                models, err = fetch_models(a["base_url"], a["api_key"])
+                if models:
+                    set_state(user_id, models=models, page=0)
+                    send_model_picker(chat_id, user_id, 0, message_id=mid)
+                else:
+                    set_state(user_id, step="manual_model", models=[])
+                    edit_or_send(chat_id, f"⚠️ Models fetch nahi hue: {err}\n\nModel ka exact naam type karke bhejo:", message_id=mid)
+        elif action == "page":
+            send_model_picker(chat_id, user_id, int(arg), message_id=mid)
+        elif action == "model":
+            st = get_state(user_id)
+            models = st.get("models", [])
+            idx = int(arg)
+            if 0 <= idx < len(models):
+                finish_model_choice(chat_id, user_id, models[idx], message_id=mid)
+            else:
+                edit_or_send(chat_id, "❌ Session expired. Start again from /admin", message_id=mid)
+        elif action == "manualmodel":
+            set_state(user_id, step="manual_model")
+            edit_or_send(chat_id, "✍️ Model ka exact naam type karke bhejo, main test karke save karunga:", message_id=mid)
+        elif action == "toggle":
+            a = apis.find_one({"name": arg})
+            if a:
+                apis.update_one({"name": arg}, {"$set": {"enabled": not a["enabled"]}})
+                send_api_detail(chat_id, arg, message_id=mid)
+        elif action in ("up", "down"):
+            a = apis.find_one({"name": arg})
+            if a:
+                neighbor = apis.find_one(
+                    {"priority": {"$lt" if action == "up" else "$gt": a["priority"]}},
+                    sort=[("priority", -1 if action == "up" else 1)])
+                if neighbor:
+                    apis.update_one({"name": arg}, {"$set": {"priority": neighbor["priority"]}})
+                    apis.update_one({"name": neighbor["name"]}, {"$set": {"priority": a["priority"]}})
+                send_api_list(chat_id, message_id=mid)
+        elif action == "del":
+            edit_or_send(chat_id, f"🗑 Delete API '{arg}'? Ye wapas nahi aayegi.",
+                 reply_markup={"inline_keyboard": [[
+                     {"text": "✅ Yes, delete", "callback_data": f"adm:delok:{arg}"},
+                     {"text": "❌ No", "callback_data": f"adm:api:{arg}"}]]}, message_id=mid)
+        elif action == "delok":
+            apis.delete_one({"name": arg})
+            send_api_list(chat_id, message_id=mid)
+
+def handle_inline(q):
+    text = (q.get("query") or "").strip()
+    if len(text) < 3:
+        return
+    user_id = q.get("from", {}).get("id")
+    reply = ai_reply(user_id, text)
+    tg("answerInlineQuery", inline_query_id=q["id"], cache_time=0, results=[{
+        "type": "article", "id": "1", "title": "🤖 AI Reply",
+        "description": reply[:100],
+        "input_message_content": {"message_text": md_to_html(reply[:3900]), "parse_mode": "HTML"}}])
+
+def health_server():
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    class H(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200); self.end_headers(); self.wfile.write(b"OK")
+        def log_message(self, *a): pass
+    HTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), H).serve_forever()
+
+def main():
+    threading.Thread(target=health_server, daemon=True).start()
+    tg("setMyCommands", commands=[
+        {"command": "start", "description": "Start / main menu"},
+        {"command": "settings", "description": "Language settings"},
+        {"command": "reset", "description": "Clear chat history"},
+        {"command": "me", "description": "My profile & limit"},
+        {"command": "export", "description": "Download chat history"},
+        {"command": "help", "description": "Help & features"},
+    ])
+    tg("setChatMenuButton", menu_button={"type": "commands"})
+    print("setMySettings:", tg("setMySettings", inline_mode=True, inline_placeholder="Ask AI anything..."))
+    print("Bot started")
+    offset = None
+    while True:
+        try:
+            r = requests.get(f"{TG}/getUpdates",
+                             params={"timeout": 50, "offset": offset,
+                                     "allowed_updates": '["message","callback_query","my_chat_member","inline_query"]'},
+                             timeout=60).json()
+            for upd in r.get("result", []):
+                offset = upd["update_id"] + 1
+                if "message" in upd:
+                    threading.Thread(target=handle, args=(upd["message"],), daemon=True).start()
+                elif "inline_query" in upd:
+                    threading.Thread(target=handle_inline, args=(upd["inline_query"],), daemon=True).start()
+                elif "my_chat_member" in upd:
+                    threading.Thread(target=handle_my_chat_member, args=(upd["my_chat_member"],), daemon=True).start()
+                elif "callback_query" in upd:
+                    threading.Thread(target=handle_callback, args=(upd["callback_query"],), daemon=True).start()
+        except Exception as e:
+            print("Loop error", e); time.sleep(5)
+
+if __name__ == "__main__":
+    main()
