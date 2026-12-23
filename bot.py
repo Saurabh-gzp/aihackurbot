@@ -1,4 +1,5 @@
-import os, re, time, threading, html, json, requests
+import os, re, time, threading, html, json, requests, traceback
+from datetime import datetime, timezone, timedelta
 from pymongo import MongoClient
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
@@ -13,8 +14,13 @@ users = db["users"]
 admin_state = db["admin_state"]  # owner-only add/change API flow state
 config = db["config"]
 allowed_chats = db["allowed_chats"]
+usage = db["usage"]        # per-provider-call log for stats (TTL 30d)
 user_apis = db["user_apis"]  # per-user BYOK APIs {user_id,name,base_url,api_key,model,caps,enabled}  # groups/channels owner added bot to
 DEFAULT_SYSTEM = "You are a helpful AI assistant. Be direct and useful."
+
+SESSION = requests.Session()  # pooled connections: TG drafts + providers reuse TLS
+_adapter = requests.adapters.HTTPAdapter(pool_connections=20, pool_maxsize=50)
+SESSION.mount("https://", _adapter); SESSION.mount("http://", _adapter)
 
 _cfg_cache = {}  # key -> (value, ts); config read on every message, cache 30s
 _MISSING = object()
@@ -52,15 +58,75 @@ def system_prompt(lang):
     rule = LANGUAGES.get(lang, LANGUAGES[DEFAULT_LANG])[1]
     return f"{get_system_prompt()}\n\n{rule}"
 
+_lang_cache = {}
 def user_lang(user_id):
-    u = users.find_one({"user_id": user_id}) or {}
-    return u.get("lang", DEFAULT_LANG)
-
-def tg(method, **kw):
+    hit = _lang_cache.get(user_id)
+    if hit and time.time() - hit[1] < 60:
+        return hit[0]
     try:
-        return requests.post(f"{TG}/{method}", json=kw, timeout=30).json()
+        u = users.find_one({"user_id": user_id}) or {}
+    except Exception:
+        return DEFAULT_LANG
+    lang = u.get("lang", DEFAULT_LANG)
+    _lang_cache[user_id] = (lang, time.time())
+    return lang
+
+def scrub(text):
+    """Remove anything token/key-like before logging or alerting owner."""
+    t = str(text)
+    t = re.sub(r"(sk-|ghp_|rnd_|mp__|fm_live_|fk_|Bearer\s+)[A-Za-z0-9_\-\.]{8,}", r"\1***", t)
+    t = re.sub(r"\b[A-Za-z0-9_\-]{32,}\b", "***", t)
+    t = t.replace(BOT_TOKEN, "***")
+    return t[:600]
+
+_alert_lock = threading.Lock()
+_alert_last = {}       # throttle key -> last sent ts
+_alert_suppressed = {} # throttle key -> count suppressed since last sent
+def owner_alert(where, detail, code="", throttle_key=None, window=600):
+    """DM owner about an error. Throttled per key (default where+code) so an
+    outage sends 1 alert/10min + suppressed count, never spam. Never raises:
+    if Telegram itself is down the alert just prints and is dropped."""
+    try:
+        key = throttle_key or f"{where}|{code}"
+        now = time.time()
+        with _alert_lock:
+            if now - _alert_last.get(key, 0) < window:
+                _alert_suppressed[key] = _alert_suppressed.get(key, 0) + 1
+                return
+            suppressed = _alert_suppressed.pop(key, 0)
+            _alert_last[key] = now
+        ist = datetime.fromtimestamp(now, timezone(timedelta(hours=5, minutes=30)))
+        text = (f"🚨 Error\nWhere: {where}\n"
+                + (f"Code: {code}\n" if code else "")
+                + f"Detail: {scrub(detail)}\nTime: {ist:%d %b %H:%M:%S} IST"
+                + (f"\n(+{suppressed} similar suppressed)" if suppressed else ""))
+        SESSION.post(f"{TG}/sendMessage",
+                     json={"chat_id": ADMIN_ID, "text": text[:3900]}, timeout=15)
     except Exception as e:
-        print("TG error", e); return {}
+        print("owner_alert failed (dropped):", scrub(e))
+
+_BENIGN_TG = ("message is not modified", "query is too old",
+              "message to delete not found", "message to edit not found")
+def tg(method, **kw):
+    for attempt in (1, 2):
+        try:
+            r = SESSION.post(f"{TG}/{method}", json=kw, timeout=30).json()
+        except Exception as e:
+            print("TG error", method, scrub(e))
+            owner_alert(f"Telegram API {method}", e, code="network")
+            return {}
+        if r.get("ok"):
+            return r
+        code = r.get("error_code")
+        desc = str(r.get("description", ""))
+        if code == 429 and attempt == 1:
+            wait = min(int((r.get("parameters") or {}).get("retry_after", 3)), 30)
+            time.sleep(wait)
+            continue
+        if not any(b in desc.lower() for b in _BENIGN_TG):
+            owner_alert(f"Telegram API {method}", desc, code=code)
+        return r
+    return {}
 
 def md_to_html(text):
     t = html.escape(text)
@@ -105,7 +171,7 @@ def send(chat_id, text, reply_markup=None):
         ext = {"html": "html", "python": "py", "javascript": "js", "js": "js",
                "css": "css", "java": "java", "c": "c", "cpp": "cpp", "json": "json"}
         for i, (lang, code) in enumerate(blocks[:3]):
-            requests.post(f"{TG}/sendDocument",
+            SESSION.post(f"{TG}/sendDocument",
                 data={"chat_id": chat_id, "caption": f"📄 Code file {i+1} ({lang or 'text'})"},
                 files={"document": (f"code-{i+1}.{ext.get(lang.lower(),'txt')}",
                                     io.BytesIO(code.strip().encode()), "text/plain")},
@@ -145,7 +211,7 @@ def deliver_reply(chat_id, question, reply, reply_markup=None):
                  for w in (question or "").split()]
         words = [w for w in words if w][:4]
         fname = ((" ".join(words) or "response")[:60].strip() or "response") + ".md"
-        requests.post(f"{TG}/sendDocument",
+        SESSION.post(f"{TG}/sendDocument",
             data={"chat_id": chat_id, "caption": "📄 Complete response"},
             files={"document": (fname, io.BytesIO(reply.encode()), "text/markdown")},
             timeout=60)
@@ -194,6 +260,10 @@ def send_settings(chat_id, user_id, message_id=None):
     markup["inline_keyboard"].append(
         [{"text": "🤖 Model", "callback_data": "model", "style": "primary"},
          {"text": "🔌 My AI (Own API)", "callback_data": "myai", "style": "success"}])
+    vr = (users.find_one({"user_id": user_id}, {"voice_reply": 1}) or {}).get("voice_reply")
+    markup["inline_keyboard"].append(
+        [{"text": f"🎙 Voice reply: {'✅ ON' if vr else '⬜ OFF'}",
+          "callback_data": "voicereply"}])
     edit_or_send(chat_id,
          f"⚙️ Settings\n\n🌐 Language: {LANGUAGES[current][0]}\n\n"
          "Choose your reply language below. It applies to all your chats with this bot.",
@@ -315,6 +385,133 @@ ACTIVE = {}  # user_id -> set of draft_ids currently generating
 _rr = 0
 _rr_own = 0
 
+
+# ---------- Key cooldown + usage logging + stats ----------
+def _api_coll(api):
+    return user_apis if "user_id" in api else apis
+
+def _api_filter(api):
+    if api.get("_id") is not None:
+        return {"_id": api["_id"]}
+    f = {"name": api.get("name")}
+    if "user_id" in api:
+        f["user_id"] = api["user_id"]
+    return f
+
+def _drop_cooled(pool):
+    """Skip keys in cooldown; if ALL are cooled, return all (better to try
+    a cooled key than fail the user outright)."""
+    now = time.time()
+    fresh = [a for a in pool if (a.get("cooldown_until") or 0) <= now]
+    return fresh or pool
+
+def _usage_tokens(data):
+    try:
+        u = (data or {}).get("usage") or {}
+        t = u.get("total_tokens")
+        if t is None:
+            t = (u.get("prompt_tokens") or 0) + (u.get("completion_tokens") or 0)
+        return int(t) or None
+    except Exception:
+        return None
+
+def record_result(api, ok, status, latency_ms, tokens=None, user_id=None,
+                  kind="text", detail=""):
+    """Update key health (cooldown) + log usage + alert owner on failure.
+    Never raises - bookkeeping must not break a user reply."""
+    try:
+        now = time.time()
+        if ok:
+            if api.get("fail_count") or api.get("cooldown_until"):
+                _api_coll(api).update_one(_api_filter(api),
+                    {"$set": {"fail_count": 0, "cooldown_until": 0}})
+        else:
+            fails = int(api.get("fail_count") or 0) + 1
+            cooldown = 0
+            if status == 429:
+                cooldown = now + 60
+            elif status in (401, 403):
+                cooldown = now + 3600
+            elif (status == 0 or (status or 0) >= 500) and fails >= 3:
+                cooldown = now + 30
+            upd = {"fail_count": fails}
+            if cooldown:
+                upd["cooldown_until"] = cooldown
+            _api_coll(api).update_one(_api_filter(api), {"$set": upd})
+            owner_alert(f"Provider {provider_name(api.get('name','?'))} ({kind})",
+                        f"key {api.get('name')} model {api.get('model')}: {detail or 'failed'}"
+                        + (f" - key cooled {int(cooldown-now)}s" if cooldown else ""),
+                        code=status or "network",
+                        throttle_key=f"prov|{api.get('base_url')}|{status}")
+        usage.insert_one({
+            "ts": now, "ts_dt": datetime.fromtimestamp(now, timezone.utc),
+            "provider": provider_name(api.get("name", "?")),
+            "key": api.get("name"), "model": api.get("model"),
+            "ok": bool(ok), "status": status, "kind": kind,
+            "latency_ms": int(latency_ms), "tokens": tokens,
+            "user_id": user_id})
+    except Exception as e:
+        print("record_result failed:", scrub(e))
+
+def _ist_day_start():
+    ist = timezone(timedelta(hours=5, minutes=30))
+    now = datetime.now(ist)
+    return now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+
+def stats_text():
+    """Owner stats. Safe when usage collection is empty/missing."""
+    try:
+        day = _ist_day_start(); week = day - 6 * 86400
+        def agg(since):
+            rows = list(usage.aggregate([
+                {"$match": {"ts": {"$gte": since}}},
+                {"$group": {"_id": None, "n": {"$sum": 1},
+                            "ok": {"$sum": {"$cond": ["$ok", 1, 0]}},
+                            "tok": {"$sum": {"$ifNull": ["$tokens", 0]}}}}]))
+            return rows[0] if rows else {"n": 0, "ok": 0, "tok": 0}
+        t, w = agg(day), agg(week)
+        def pct(a):
+            return f"{round(100 * a['ok'] / a['n'])}%" if a["n"] else "-"
+        dau = len(usage.distinct("user_id", {"ts": {"$gte": day},
+                                             "user_id": {"$ne": None}}))
+        prov = list(usage.aggregate([
+            {"$match": {"ts": {"$gte": day}}},
+            {"$group": {"_id": "$provider", "n": {"$sum": 1},
+                        "tok": {"$sum": {"$ifNull": ["$tokens", 0]}}}},
+            {"$sort": {"n": -1}}, {"$limit": 8}]))
+        keys = list(usage.aggregate([
+            {"$match": {"ts": {"$gte": day}}},
+            {"$group": {"_id": "$key", "n": {"$sum": 1},
+                        "ok": {"$sum": {"$cond": ["$ok", 1, 0]}}}},
+            {"$sort": {"n": -1}}, {"$limit": 10}]))
+        cooled = apis.count_documents(
+            {"enabled": True, "cooldown_until": {"$gt": time.time()}})
+        lines = ["📊 Stats", "",
+                 f"Today: {t['n']} calls, {pct(t)} ok, {t['tok']:,} tokens, {dau} active users",
+                 f"7 days: {w['n']} calls, {pct(w)} ok, {w['tok']:,} tokens", ""]
+        if prov:
+            lines.append("Providers today:")
+            lines += [f"• {p['_id']}: {p['n']} calls, {p['tok']:,} tok" for p in prov]
+            lines.append("")
+        if keys:
+            lines.append("Top keys today:")
+            lines += [f"• {k['_id']}: {k['n']} calls ({k['ok']} ok)" for k in keys]
+            lines.append("")
+        if not t["n"]:
+            lines.append("No usage logged yet today.")
+            lines.append("")
+        lines.append(f"Users: {users.count_documents({})}  •  "
+                     f"Messages: {history.count_documents({})}  •  "
+                     f"APIs: {apis.count_documents({'enabled': True})}"
+                     f"/{apis.count_documents({})} on"
+                     + (f"  •  ❄️ {cooled} cooled" if cooled else ""))
+        return "\n".join(lines)
+    except Exception as e:
+        owner_alert("Stats", e)
+        return (f"📊 Stats\nUsers: {users.count_documents({})}\n"
+                f"Messages: {history.count_documents({})}\n"
+                f"APIs: {apis.count_documents({})}")
+
 def ai_stream(chat_id, user_id, text, hist_key=None):
     """Stream reply via sendMessageDraft (Bot API 9.5), fallback to normal send.
     hist_key scopes history (group chats never see private history)."""
@@ -338,18 +535,23 @@ def ai_stream(chat_id, user_id, text, hist_key=None):
             {"text": "🔄 Regenerate", "callback_data": "regen", "style": "primary"},
             {"text": "📋 Copy", "copy_text": {"text": reply[:256]}, "style": "success"}]]}
         deliver_reply(chat_id, text, reply, reply_markup=markup)
+        maybe_voice_reply(chat_id, user_id, reply)
         STOPPED.discard(draft_id)
         ACTIVE.get(user_id, set()).discard(draft_id)
         return True
+    tried = 0
     for api in ordered_apis("text", user_id):
-        full = ""
+        full = ""; tried += 1; t0 = time.time(); tok = None
         try:
-            with requests.post(api["base_url"].rstrip("/") + "/chat/completions",
+            with SESSION.post(api["base_url"].rstrip("/") + "/chat/completions",
                 headers={"Authorization": f"Bearer {api['api_key']}"},
                 json={"model": api["model"], "messages": fit_history(list(msgs), api.get("context_length")), "stream": True},
                 timeout=180, stream=True) as r:
                 if r.status_code != 200:
-                    print("provider", api.get("name"), "HTTP", r.status_code, r.text[:150], flush=True)
+                    body = scrub(r.text[:200])
+                    print("provider", api.get("name"), "HTTP", r.status_code, body, flush=True)
+                    record_result(api, False, r.status_code, (time.time()-t0)*1000,
+                                  user_id=user_id, kind="text", detail=body)
                     continue
                 full, last_push = "", 0
                 for line in r.iter_lines():
@@ -361,7 +563,9 @@ def ai_stream(chat_id, user_id, text, hist_key=None):
                     if payload == b"[DONE]":
                         break
                     try:
-                        delta, reason = extract_delta(json.loads(payload))
+                        chunk = json.loads(payload)
+                        delta, reason = extract_delta(chunk)
+                        tok = _usage_tokens(chunk) or tok
                     except Exception:
                         continue
                     if reason:
@@ -382,6 +586,8 @@ def ai_stream(chat_id, user_id, text, hist_key=None):
                         last_push = time.time()
                 reply = clean_reply(full)
                 if reply:
+                    record_result(api, True, 200, (time.time()-t0)*1000, tokens=tok,
+                                  user_id=user_id, kind="text")
                     return finish(reply + ("\n\n⏹ Stopped" if draft_id in STOPPED else ""))
                 if draft_id in STOPPED:  # stopped during thinking: do not retry
                     STOPPED.discard(draft_id)
@@ -389,8 +595,12 @@ def ai_stream(chat_id, user_id, text, hist_key=None):
                     send(chat_id, "⏹ Stopped")
                     return True
                 # thinking-only / empty reply: fall through to next API
+                record_result(api, False, 200, (time.time()-t0)*1000,
+                              user_id=user_id, kind="text", detail="empty reply")
         except Exception as e:
-            print("stream fail", api.get("name"), str(e)[:150])
+            print("stream fail", api.get("name"), scrub(e))
+            record_result(api, False, 0, (time.time()-t0)*1000,
+                          user_id=user_id, kind="text", detail=scrub(e))
             partial = clean_reply(full)
             if partial:  # keep what already streamed instead of re-calling every API
                 try:
@@ -399,6 +609,10 @@ def ai_stream(chat_id, user_id, text, hist_key=None):
                     pass
     STOPPED.discard(draft_id)
     ACTIVE.get(user_id, set()).discard(draft_id)
+    if tried:
+        owner_alert("All providers down (stream)",
+                    f"{tried} keys tried, none replied. User {user_id}",
+                    throttle_key="alldown|stream")
     return False
 
 def ai_reply(user_id, text, hist_key=None, store=True):
@@ -412,14 +626,17 @@ def ai_reply(user_id, text, hist_key=None, store=True):
     msgs.append({"role": "user", "content": text})
     last_err = "No API configured. Admin: /addapi name|base_url|api_key|model"
     for api in ordered_apis("text", user_id):
+        t0 = time.time()
         try:
-            r = requests.post(api["base_url"].rstrip("/") + "/chat/completions",
+            r = SESSION.post(api["base_url"].rstrip("/") + "/chat/completions",
                 headers={"Authorization": f"Bearer {api['api_key']}"},
                 json={"model": api["model"], "messages": fit_history(list(msgs), api.get("context_length"))},
                 timeout=120)
             data = r.json()
             reply = clean_reply(extract_delta(data)[0])
-            if reply:
+            if reply and r.status_code == 200:
+                record_result(api, True, 200, (time.time()-t0)*1000,
+                              tokens=_usage_tokens(data), user_id=user_id, kind="text")
                 if store:
                     history.insert_many([
                         {"user_id": hist_key, "role": "user", "content": text, "ts": time.time()},
@@ -428,10 +645,15 @@ def ai_reply(user_id, text, hist_key=None, store=True):
             err = data.get("error") if isinstance(data, dict) else None
             detail = err.get("message") if isinstance(err, dict) else err
             last_err = f"{api['name']}: HTTP {r.status_code} {detail or 'empty reply'}"[:220]
+            record_result(api, False, r.status_code, (time.time()-t0)*1000,
+                          user_id=user_id, kind="text", detail=scrub(detail or "empty reply"))
         except Exception as e:
-            last_err = f"{api['name']}: {str(e)[:200]}"
+            last_err = f"{api['name']}: {scrub(e)}"[:220]
             print("API fail", last_err)
-    print("all providers failed:", last_err)
+            record_result(api, False, 0, (time.time()-t0)*1000,
+                          user_id=user_id, kind="text", detail=scrub(e))
+    print("all providers failed:", scrub(last_err))
+    owner_alert("All providers down (reply)", last_err, throttle_key="alldown|reply")
     if user_id == ADMIN_ID or has_own_api(user_id):
         return "⚠️ " + last_err
     return "⚠️ All AI providers are busy right now. Please try again in a moment."
@@ -483,7 +705,7 @@ def ordered_apis(cap="text", user_id=None):
             if len(own) > 1:  # rotate user's own keys like owner keys
                 _rr_own = (_rr_own + 1) % len(own)
                 own = own[_rr_own:] + own[:_rr_own]
-            return own  # user's own API first, no owner quota used
+            return _drop_cooled(own)  # user's own API first, no owner quota used
     all_apis = list(apis.find({"enabled": True}).sort("priority", 1))
     capable = [a for a in all_apis if cap in api_caps(a)]
     pool = capable or all_apis
@@ -505,7 +727,7 @@ def ordered_apis(cap="text", user_id=None):
                     if len(head) > 1:
                         _rr = (_rr + 1) % len(head)
                         head = head[_rr:] + head[:_rr]
-                    return head + tail
+                    return _drop_cooled(head + tail)
     # round-robin: rotate keys so many keys of one provider share load instead
     # of the first key eating every request (rate limits). A ⭐ default
     # provider's keys go first and rotate among themselves.
@@ -516,11 +738,11 @@ def ordered_apis(cap="text", user_id=None):
         if len(head) > 1:
             _rr = (_rr + 1) % len(head)
             head = head[_rr:] + head[:_rr]
-        return head + tail
+        return _drop_cooled(head + tail)
     if len(pool) > 1:
         _rr = (_rr + 1) % len(pool)
         pool = pool[_rr:] + pool[:_rr]
-    return pool
+    return _drop_cooled(pool)
 
 def split_thinking(text):
     """Return (thinking, main). Thinking shown live in quote, never stored."""
@@ -569,7 +791,7 @@ def mask_key(key):
 def model_context(base_url, api_key, model):
     """Real context limit from provider /models metadata, if given."""
     try:
-        r = requests.get(base_url.rstrip("/") + "/models",
+        r = SESSION.get(base_url.rstrip("/") + "/models",
                          headers={"Authorization": f"Bearer {api_key}"}, timeout=20)
         for m in r.json().get("data", []):
             if m.get("id") == model:
@@ -597,7 +819,7 @@ def fit_history(msgs, ctx):
 def fetch_models(base_url, api_key):
     """GET {base}/models -> (model_id list, error string)."""
     try:
-        r = requests.get(base_url.rstrip("/") + "/models",
+        r = SESSION.get(base_url.rstrip("/") + "/models",
                          headers={"Authorization": f"Bearer {api_key}"}, timeout=30)
         data = r.json()
         items = data.get("data") or data.get("models") or []
@@ -618,7 +840,7 @@ def fetch_models(base_url, api_key):
 def test_api(base_url, api_key, model):
     """Real chat test -> (ok, detail)."""
     try:
-        r = requests.post(base_url.rstrip("/") + "/chat/completions",
+        r = SESSION.post(base_url.rstrip("/") + "/chat/completions",
             headers={"Authorization": f"Bearer {api_key}"},
             json={"model": model,
                   "messages": [{"role": "user", "content": "Reply with exactly: OK"}]},
@@ -1127,7 +1349,7 @@ def admin_cmd(chat_id, text):
         r = apis.update_one({"name": arg.strip()}, {"$set": {"enabled": cmd == "/onapi"}})
         send(chat_id, "✅ Done" if r.matched_count else "Not found")
     elif cmd == "/stats":
-        send(chat_id, f"Users: {users.count_documents({})}\nMessages: {history.count_documents({})}\nAPIs: {apis.count_documents({})}")
+        send(chat_id, stats_text())
     elif cmd == "/broadcast":
         if not arg.strip():
             return send(chat_id, "Format: /broadcast your message")
@@ -1191,8 +1413,19 @@ def is_member(user_id, force=False):
     except Exception:
         return False
 
+_own_cache = {}
 def has_own_api(user_id):
-    return bool(user_id) and bool(user_apis.find_one({"user_id": user_id, "enabled": True}))
+    if not user_id:
+        return False
+    hit = _own_cache.get(user_id)
+    if hit and time.time() - hit[1] < 60:
+        return hit[0]
+    try:
+        ok = bool(user_apis.find_one({"user_id": user_id, "enabled": True}))
+    except Exception:
+        return False
+    _own_cache[user_id] = (ok, time.time())
+    return ok
 
 def unlimited(user_id):
     """Owner, channel members and BYOK users are never free-limit gated."""
@@ -1217,8 +1450,8 @@ STRINGS = {
   "cleared": "🧹 History cleared",
   "empty_hist": "📭 Your history is empty.",
   "photo_fail": "⚠️ Couldn't understand the photo — the current model may not support vision.",
-  "file_type": "📄 Only .txt / .md files are supported.",
-  "file_big": "📄 File is too large (max 200KB).",
+  "file_type": "📄 Supported files: txt, md, pdf, code files (py/js/json/csv/html...).",
+  "file_big": "📄 File is too large (max 1MB).",
   "member": "✅ Channel member — unlimited chat",
   "free_used": "🎁 Free prompts: {used}/{limit} used",
  },
@@ -1256,6 +1489,82 @@ def send_help(chat_id, user_id, message_id=None):
         rows.append([{"text": "👑 Admin Panel", "callback_data": "adm:panel", "style": "success"}])
     edit_or_send(chat_id, text, reply_markup={"inline_keyboard": rows}, message_id=message_id)
 
+
+IMG_SIZES = {"square": "1024x1024", "wide": "1792x1024", "tall": "1024x1792"}
+def generate_image(chat_id, user_id, prompt, size="square"):
+    """Returns 'ok' | 'no_api' | 'failed' so caller can message clearly."""
+    apis_list = [a for a in ordered_apis("image", user_id) if "image" in api_caps(a)]
+    if not apis_list:
+        return "no_api"
+    markup = {"inline_keyboard": [[
+        {"text": "🔄 Regenerate", "callback_data": "imgregen", "style": "primary"}]]}
+    for api in apis_list:
+        t0 = time.time()
+        try:
+            r = SESSION.post(api["base_url"].rstrip("/") + "/images/generations",
+                headers={"Authorization": f"Bearer {api['api_key']}"},
+                json={"model": api["model"], "prompt": prompt, "n": 1,
+                      "size": IMG_SIZES.get(size, IMG_SIZES["square"])}, timeout=180)
+            item = (r.json().get("data") or [{}])[0]
+            ok = bool(item.get("url") or item.get("b64_json"))
+            record_result(api, ok, r.status_code, (time.time()-t0)*1000,
+                          user_id=user_id, kind="image",
+                          detail="" if ok else scrub(r.text[:200]))
+            if item.get("url"):
+                tg("sendPhoto", chat_id=chat_id, photo=item["url"],
+                   caption=f"🖼 {prompt[:200]}", reply_markup=markup)
+                return "ok"
+            if item.get("b64_json"):
+                import io, base64, json as _json
+                SESSION.post(f"{TG}/sendPhoto",
+                    data={"chat_id": chat_id, "caption": f"🖼 {prompt[:200]}",
+                          "reply_markup": _json.dumps(markup)},
+                    files={"photo": ("image.png", io.BytesIO(base64.b64decode(item["b64_json"])), "image/png")},
+                    timeout=60)
+                return "ok"
+        except Exception as e:
+            record_result(api, False, 0, (time.time()-t0)*1000,
+                          user_id=user_id, kind="image", detail=scrub(e))
+            continue
+    return "failed"
+
+def speak_text(chat_id, user_id, text):
+    """TTS via voice-capable API. Returns True if voice sent."""
+    for api in ordered_apis("voice", user_id):
+        if "voice" not in api_caps(api):
+            continue
+        t0 = time.time()
+        try:
+            r = SESSION.post(api["base_url"].rstrip("/") + "/audio/speech",
+                headers={"Authorization": f"Bearer {api['api_key']}"},
+                json={"model": api["model"], "input": text[:4000], "voice": "alloy"},
+                timeout=120)
+            ok = r.status_code == 200 and len(r.content) > 1000
+            record_result(api, ok, r.status_code, (time.time()-t0)*1000,
+                          user_id=user_id, kind="voice",
+                          detail="" if ok else f"HTTP {r.status_code}")
+            if ok:
+                import io
+                SESSION.post(f"{TG}/sendVoice", data={"chat_id": chat_id},
+                    files={"voice": ("voice.mp3", io.BytesIO(r.content), "audio/mpeg")},
+                    timeout=60)
+                return True
+        except Exception as e:
+            record_result(api, False, 0, (time.time()-t0)*1000,
+                          user_id=user_id, kind="voice", detail=scrub(e))
+            continue
+    return False
+
+def maybe_voice_reply(chat_id, user_id, reply):
+    """Settings toggle: also send the text reply as voice. Silent skip when
+    toggle off, no TTS API, or reply too long - text already delivered."""
+    try:
+        u = users.find_one({"user_id": user_id}, {"voice_reply": 1}) or {}
+        if u.get("voice_reply") and reply and len(reply) <= 1500:
+            speak_text(chat_id, user_id, clean_reply(reply))
+    except Exception as e:
+        print("voice reply skip:", scrub(e))
+
 def handle(msg):
     chat_id = msg["chat"]["id"]
     if msg["chat"].get("type") in ("group", "supergroup", "channel"):
@@ -1286,7 +1595,7 @@ def handle(msg):
                 return
             try:
                 f = tg("getFile", file_id=doc["file_id"])["result"]
-                content = requests.get(
+                content = SESSION.get(
                     f"https://api.telegram.org/file/bot{BOT_TOKEN}/{f['file_path']}",
                     timeout=30).text.strip()
                 if len(content) < 5:
@@ -1312,20 +1621,29 @@ def handle(msg):
         tg("sendChatAction", chat_id=chat_id, action="typing")
         try:
             f = tg("getFile", file_id=msg["photo"][-1]["file_id"])["result"]
-            img = requests.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{f['file_path']}", timeout=30).content
+            img = SESSION.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{f['file_path']}", timeout=30).content
             import base64
             b64 = base64.b64encode(img).decode()
-            msgs = [{"role": "system", "content": system_prompt(user_lang(user_id))},
-                    {"role": "user", "content": [
+            recent = list(history.find({"user_id": hist_key},
+                {"_id": 0, "role": 1, "content": 1}).sort("ts", -1).limit(4))[::-1]
+            msgs = [{"role": "system", "content": system_prompt(user_lang(user_id))}]
+            msgs += [{"role": h["role"], "content": h["content"]} for h in recent]
+            msgs.append({"role": "user", "content": [
                         {"type": "text", "text": caption},
-                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}]}]
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}]})
             done = False
             for api in ordered_apis("vision", user_id):
+                t0 = time.time()
                 try:
-                    r = requests.post(api["base_url"].rstrip("/") + "/chat/completions",
+                    r = SESSION.post(api["base_url"].rstrip("/") + "/chat/completions",
                         headers={"Authorization": f"Bearer {api['api_key']}"},
                         json={"model": api["model"], "messages": msgs}, timeout=120)
-                    reply = clean_reply(extract_delta(r.json())[0])
+                    data = r.json()
+                    reply = clean_reply(extract_delta(data)[0])
+                    record_result(api, bool(reply) and r.status_code == 200,
+                                  r.status_code, (time.time()-t0)*1000,
+                                  tokens=_usage_tokens(data), user_id=user_id,
+                                  kind="vision", detail="no vision reply" if not reply else "")
                     if reply:
                         history.insert_many([
                             {"user_id": hist_key, "role": "user",
@@ -1333,18 +1651,25 @@ def handle(msg):
                             {"user_id": hist_key, "role": "assistant",
                              "content": reply, "ts": time.time()}])
                         send(chat_id, reply); done = True; break
-                except Exception:
+                except Exception as e:
+                    record_result(api, False, 0, (time.time()-t0)*1000,
+                                  user_id=user_id, kind="vision", detail=scrub(e))
                     continue
             if not done:
                 send(chat_id, tr(user_id, "photo_fail"))
         except Exception as e:
-            send(chat_id, f"⚠️ Photo error: {str(e)[:150]}")
+            owner_alert("Photo handler", e)
+            send(chat_id, "⚠️ Photo error, please try again.")
         return
     if msg.get("document") and user_id:
         doc = msg["document"]
-        if not doc.get("file_name", "").lower().endswith((".txt", ".md")):
+        fname = doc.get("file_name", "").lower()
+        TEXT_EXT = (".txt", ".md", ".py", ".js", ".ts", ".json", ".csv", ".html",
+                    ".css", ".java", ".c", ".cpp", ".log", ".xml", ".yml",
+                    ".yaml", ".sh")
+        if not fname.endswith(TEXT_EXT + (".pdf",)):
             return send(chat_id, tr(user_id, "file_type"))
-        if doc.get("file_size", 0) > 200000:
+        if doc.get("file_size", 0) > 1000000:
             return send(chat_id, tr(user_id, "file_big"))
         if user_id != ADMIN_ID:
             u = users.find_one({"user_id": user_id}) or {}
@@ -1358,7 +1683,22 @@ def handle(msg):
         tg("sendChatAction", chat_id=chat_id, action="typing")
         try:
             f = tg("getFile", file_id=doc["file_id"])["result"]
-            content = requests.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{f['file_path']}", timeout=30).text
+            raw = SESSION.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{f['file_path']}", timeout=60).content
+            if fname.endswith(".pdf"):
+                try:
+                    import io
+                    from pypdf import PdfReader
+                    content = "\n".join((p.extract_text() or "")
+                                         for p in PdfReader(io.BytesIO(raw)).pages)
+                except ImportError:
+                    return send(chat_id, "⚠️ PDF support is not installed on the server yet.")
+                except Exception as e:
+                    owner_alert("PDF read", e)
+                    return send(chat_id, "⚠️ Could not read this PDF (it may be scanned/image-only).")
+                if not content.strip():
+                    return send(chat_id, "⚠️ No readable text in this PDF (scanned/image-only?).")
+            else:
+                content = raw.decode("utf-8", "ignore")
             q = (msg.get("caption") or "Summarize this file and give the main points.").strip()
             reply = ai_reply(user_id, f"{q}\n\n--- FILE ---\n{content}",
                              hist_key=hist_key, store=False)
@@ -1368,10 +1708,13 @@ def handle(msg):
                 {"user_id": hist_key, "role": "assistant", "content": reply, "ts": time.time()}])
             send(chat_id, reply)
         except Exception as e:
-            send(chat_id, f"⚠️ File error: {str(e)[:150]}")
+            owner_alert("File handler", e)
+            send(chat_id, "⚠️ File error, please try again.")
         return
     if (msg.get("voice") or msg.get("audio")) and user_id:
         media = msg.get("voice") or msg.get("audio")
+        if (media.get("duration") or 0) > 300:
+            return send(chat_id, "🎙 Voice is too long (max 5 minutes). Send a shorter one.")
         if user_id != ADMIN_ID:
             u = users.find_one({"user_id": user_id}) or {}
             if u.get("banned"):
@@ -1384,21 +1727,27 @@ def handle(msg):
         tg("sendChatAction", chat_id=chat_id, action="typing")
         try:
             f = tg("getFile", file_id=media["file_id"])["result"]
-            audio = requests.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{f['file_path']}", timeout=30).content
+            audio = SESSION.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{f['file_path']}", timeout=30).content
             transcript = None
             for api in ordered_apis("audio", user_id):
                 if "audio" not in api_caps(api):
                     continue
+                t0 = time.time()
                 try:
                     import io
-                    r = requests.post(api["base_url"].rstrip("/") + "/audio/transcriptions",
+                    r = SESSION.post(api["base_url"].rstrip("/") + "/audio/transcriptions",
                         headers={"Authorization": f"Bearer {api['api_key']}"},
                         files={"file": ("voice.ogg", io.BytesIO(audio), "audio/ogg")},
                         data={"model": api["model"]}, timeout=120)
                     transcript = (r.json().get("text") or "").strip()
+                    record_result(api, bool(transcript), r.status_code,
+                                  (time.time()-t0)*1000, user_id=user_id,
+                                  kind="audio", detail="empty transcript" if not transcript else "")
                     if transcript:
                         break
-                except Exception:
+                except Exception as e:
+                    record_result(api, False, 0, (time.time()-t0)*1000,
+                                  user_id=user_id, kind="audio", detail=scrub(e))
                     continue
             if transcript:
                 send(chat_id, f"🎤 _{transcript}_")
@@ -1407,7 +1756,8 @@ def handle(msg):
             else:
                 send(chat_id, "⚠️ Could not understand the voice — the admin needs to add an audio/Whisper model and set it as the ⭐ Audio default.")
         except Exception as e:
-            send(chat_id, f"⚠️ Voice error: {str(e)[:150]}")
+            owner_alert("Voice handler", e)
+            send(chat_id, "⚠️ Voice error, please try again.")
         return
     if not text:
         return
@@ -1442,8 +1792,12 @@ def handle(msg):
                     reply_markup={"inline_keyboard": rows})
     if cmd0 == "/imagine":
         prompt = text[len("/imagine"):].strip()
+        size = "square"
+        m = re.search(r"\s--(wide|tall|square)\s*$", prompt)
+        if m:
+            size = m.group(1); prompt = prompt[:m.start()].strip()
         if not prompt:
-            return send(chat_id, "🖼 Usage: /imagine a cat in space")
+            return send(chat_id, "🖼 Usage: /imagine a cat in space\nAdd --wide or --tall for size.")
         if user_id != ADMIN_ID:
             u = users.find_one({"user_id": user_id}) or {}
             if u.get("banned"):
@@ -1453,26 +1807,15 @@ def handle(msg):
             if u.get("prompt_count", 0) >= free_limit() and not unlimited(user_id):
                 return send_join(chat_id, user_id)
             count_prompt(user_id)
+        users.update_one({"user_id": user_id},
+            {"$set": {"last_imagine": {"prompt": prompt, "size": size}}}, upsert=True)
         tg("sendChatAction", chat_id=chat_id, action="upload_photo")
-        for api in ordered_apis("image", user_id):
-            if "image" not in api_caps(api):
-                continue
-            try:
-                r = requests.post(api["base_url"].rstrip("/") + "/images/generations",
-                    headers={"Authorization": f"Bearer {api['api_key']}"},
-                    json={"model": api["model"], "prompt": prompt, "n": 1}, timeout=180)
-                item = r.json()["data"][0]
-                if item.get("url"):
-                    tg("sendPhoto", chat_id=chat_id, photo=item["url"], caption=f"🖼 {prompt[:200]}")
-                    return
-                if item.get("b64_json"):
-                    import io, base64
-                    requests.post(f"{TG}/sendPhoto", data={"chat_id": chat_id, "caption": f"🖼 {prompt[:200]}"},
-                        files={"photo": ("image.png", io.BytesIO(base64.b64decode(item["b64_json"])), "image/png")}, timeout=60)
-                    return
-            except Exception:
-                continue
-        return send(chat_id, "⚠️ Image model not set. Admin: add an image API and set ⭐ Image Gen default.")
+        res = generate_image(chat_id, user_id, prompt, size)
+        if res == "no_api":
+            return send(chat_id, "⚠️ No image API configured. Admin: add an image API and set ⭐ Image Gen default.")
+        if res == "failed":
+            return send(chat_id, "⚠️ Image generation failed. Please try again in a moment.")
+        return
     if cmd0 == "/speak":
         prompt = text[len("/speak"):].strip()
         if not prompt:
@@ -1487,21 +1830,11 @@ def handle(msg):
                 return send_join(chat_id, user_id)
             count_prompt(user_id)
         tg("sendChatAction", chat_id=chat_id, action="record_voice")
-        for api in ordered_apis("voice", user_id):
-            if "voice" not in api_caps(api):
-                continue
-            try:
-                r = requests.post(api["base_url"].rstrip("/") + "/audio/speech",
-                    headers={"Authorization": f"Bearer {api['api_key']}"},
-                    json={"model": api["model"], "input": prompt, "voice": "alloy"}, timeout=120)
-                if r.status_code == 200 and len(r.content) > 1000:
-                    import io
-                    requests.post(f"{TG}/sendVoice", data={"chat_id": chat_id},
-                        files={"voice": ("voice.mp3", io.BytesIO(r.content), "audio/mpeg")}, timeout=60)
-                    return
-            except Exception:
-                continue
-        return send(chat_id, "⚠️ Voice model not set. Admin: add a TTS API and set ⭐ Voice Gen default.")
+        if not any("voice" in api_caps(a) for a in ordered_apis("voice", user_id)):
+            return send(chat_id, "⚠️ No voice API configured. Admin: add a TTS API and set ⭐ Voice Gen default.")
+        if not speak_text(chat_id, user_id, prompt):
+            return send(chat_id, "⚠️ Voice generation failed. Please try again in a moment.")
+        return
     if cmd0 == "/help":
         return send_help(chat_id, user_id)
     if cmd0 in ("/settings", "/language", "/lang"):
@@ -1520,7 +1853,7 @@ def handle(msg):
             return send(chat_id, tr(user_id, "empty_hist"))
         data = "\n\n".join(f"{'You' if h['role']=='user' else 'AI'}: {h['content']}" for h in hist)
         import io
-        requests.post(f"{TG}/sendDocument", data={"chat_id": chat_id, "caption": "📄 Your chat history"},
+        SESSION.post(f"{TG}/sendDocument", data={"chat_id": chat_id, "caption": "📄 Your chat history"},
             files={"document": ("chat-history.md", io.BytesIO(data.encode()), "text/markdown")}, timeout=30)
         return
     if cmd0 == "/stop":
@@ -1685,6 +2018,37 @@ def handle_callback(cb):
                 send(cid, ai_reply(uid, last, hist_key=hk))
         elif last:
             send_join(cid, uid)
+        return
+    if data == "voicereply":
+        uid = cb.get("from", {}).get("id")
+        cid = cb["message"]["chat"]["id"]
+        u = users.find_one({"user_id": uid}, {"voice_reply": 1}) or {}
+        users.update_one({"user_id": uid},
+            {"$set": {"user_id": uid, "voice_reply": not u.get("voice_reply")}},
+            upsert=True)
+        tg("answerCallbackQuery", callback_query_id=cb["id"],
+           text="🎙 Voice reply " + ("OFF" if u.get("voice_reply") else "ON"))
+        return send_settings(cid, uid, message_id=cb["message"]["message_id"])
+    if data == "imgregen":
+        uid = cb.get("from", {}).get("id")
+        cid = cb["message"]["chat"]["id"]
+        tg("answerCallbackQuery", callback_query_id=cb["id"], text="🖼 Regenerating...")
+        u = users.find_one({"user_id": uid}) or {}
+        last = u.get("last_imagine") or {}
+        if uid != ADMIN_ID and (u.get("banned") or cfg("maintenance", False)):
+            return send(cid, tr(uid, "banned" if u.get("banned") else "maintenance"))
+        if not last.get("prompt"):
+            return send(cid, "🖼 Nothing to regenerate. Use /imagine first.")
+        if uid != ADMIN_ID:
+            if u.get("prompt_count", 0) >= free_limit() and not unlimited(uid):
+                return send_join(cid, uid)
+            count_prompt(uid)
+        tg("sendChatAction", chat_id=cid, action="upload_photo")
+        res = generate_image(cid, uid, last["prompt"], last.get("size", "square"))
+        if res == "no_api":
+            send(cid, "⚠️ No image API configured. Admin: add an image API and set ⭐ Image Gen default.")
+        elif res == "failed":
+            send(cid, "⚠️ Image generation failed. Please try again in a moment.")
         return
     if data == "joined":
         tg("answerCallbackQuery", callback_query_id=cb["id"])
@@ -1858,6 +2222,7 @@ def handle_callback(cb):
             return tg("answerCallbackQuery", callback_query_id=cb["id"], text="Unknown language")
         users.update_one({"user_id": user_id},
                          {"$set": {"user_id": user_id, "lang": code}}, upsert=True)
+        _lang_cache[user_id] = (code, time.time())
         label = LANGUAGES[code][0]
         tg("answerCallbackQuery", callback_query_id=cb["id"], text=f"Language set to {label}")
         return send_settings(chat_id, user_id, message_id=msg.get("message_id"))
@@ -1940,10 +2305,9 @@ def handle_callback(cb):
             _cfg_cache.pop("sysprompt", None)
             send_sysprompt(chat_id, message_id=mid)
         elif action == "stats":
-            edit_or_send(chat_id, f"📊 Stats\nUsers: {users.count_documents({})}\n"
-                          f"Messages: {history.count_documents({})}\n"
-                          f"APIs: {apis.count_documents({})}",
-                          reply_markup={"inline_keyboard":[[{"text":"⬅️ Owner Panel","callback_data":"adm:panel"}]]},
+            edit_or_send(chat_id, stats_text(),
+                          reply_markup={"inline_keyboard":[[{"text":"🔄 Refresh","callback_data":"adm:stats","style":"primary"},
+                                                             {"text":"⬅️ Owner Panel","callback_data":"adm:panel"}]]},
                           message_id=mid)
         elif action == "cancel":
             clear_state(user_id)
@@ -2186,20 +2550,42 @@ def health_server():
     from http.server import BaseHTTPRequestHandler, HTTPServer
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
-            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-visible-models")
+            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-cooldown-stats-alerts")
         def log_message(self, *a): pass
     HTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), H).serve_forever()
+
+def safe_run(fn, arg, where):
+    """Thread wrapper: an exception must never silently kill a user request."""
+    try:
+        fn(arg)
+    except Exception as e:
+        print(f"{where} crashed:", scrub(traceback.format_exc()[-800:]))
+        owner_alert(where, f"{type(e).__name__}: {e}", throttle_key=f"crash|{where}")
+        try:
+            chat_id = None
+            if isinstance(arg, dict):
+                chat_id = ((arg.get("message") or arg).get("chat") or {}).get("id")
+            if chat_id:
+                send(chat_id, "⚠️ Something went wrong, please try again.")
+        except Exception:
+            pass  # even the apology failing must not crash anything
 
 def main():
     for coll, keys, uniq in ((history, [("user_id", 1), ("ts", 1)], False),
                              (users, [("user_id", 1)], True),
                              (apis, [("name", 1)], True),
                              (user_apis, [("user_id", 1), ("name", 1)], True),
-                             (allowed_chats, [("chat_id", 1)], True)):
+                             (allowed_chats, [("chat_id", 1)], True),
+                             (usage, [("ts", 1)], False)):
         try:
             coll.create_index(keys, unique=uniq)
         except Exception as e:
-            print("index skip", coll.name, str(e)[:100])
+            print("index skip", coll.name, scrub(e))
+            owner_alert(f"Mongo index {coll.name}", e, throttle_key=f"index|{coll.name}")
+    try:  # usage auto-expires after 30 days
+        usage.create_index("ts_dt", expireAfterSeconds=30 * 86400)
+    except Exception as e:
+        print("usage TTL index skip", scrub(e))
     threading.Thread(target=health_server, daemon=True).start()
     tg("setMyCommands", commands=[
         {"command": "start", "description": "Start / main menu"},
@@ -2215,29 +2601,37 @@ def main():
     tg("setChatMenuButton", menu_button={"type": "commands"})
     print("setMySettings:", tg("setMySettings", supports_inline_queries=True, inline_query_placeholder="Ask AI anything...", supports_guest_queries=True))
     print("Bot started")
+    try:  # once per boot; owner_alert itself never raises
+        ist = datetime.now(timezone(timedelta(hours=5, minutes=30)))
+        SESSION.post(f"{TG}/sendMessage", json={"chat_id": ADMIN_ID,
+            "text": f"🟢 Bot started\nTime: {ist:%d %b %H:%M:%S} IST"}, timeout=15)
+    except Exception as e:
+        print("startup alert failed:", scrub(e))
     offset = None
     while True:
         try:
-            r = requests.get(f"{TG}/getUpdates",
+            r = SESSION.get(f"{TG}/getUpdates",
                              params={"timeout": 50, "offset": offset,
                                      "allowed_updates": '["message","callback_query","my_chat_member","inline_query","guest_message","stopped_message_generation"]'},
                              timeout=60).json()
             for upd in r.get("result", []):
                 offset = upd["update_id"] + 1
                 if "message" in upd:
-                    threading.Thread(target=handle, args=(upd["message"],), daemon=True).start()
+                    threading.Thread(target=safe_run, args=(handle, upd["message"], "Message handler"), daemon=True).start()
                 elif "guest_message" in upd:
-                    threading.Thread(target=handle_guest, args=(upd["guest_message"],), daemon=True).start()
+                    threading.Thread(target=safe_run, args=(handle_guest, upd["guest_message"], "Guest handler"), daemon=True).start()
                 elif "inline_query" in upd:
-                    threading.Thread(target=handle_inline, args=(upd["inline_query"],), daemon=True).start()
+                    threading.Thread(target=safe_run, args=(handle_inline, upd["inline_query"], "Inline handler"), daemon=True).start()
                 elif "my_chat_member" in upd:
-                    threading.Thread(target=handle_my_chat_member, args=(upd["my_chat_member"],), daemon=True).start()
+                    threading.Thread(target=safe_run, args=(handle_my_chat_member, upd["my_chat_member"], "Chat member handler"), daemon=True).start()
                 elif "stopped_message_generation" in upd:
                     STOPPED.add(upd["stopped_message_generation"].get("draft_id"))
                 elif "callback_query" in upd:
-                    threading.Thread(target=handle_callback, args=(upd["callback_query"],), daemon=True).start()
+                    threading.Thread(target=safe_run, args=(handle_callback, upd["callback_query"], "Callback handler"), daemon=True).start()
         except Exception as e:
-            print("Loop error", e); time.sleep(5)
+            print("Loop error", scrub(e))
+            owner_alert("Polling loop", e, throttle_key="loop")
+            time.sleep(5)
 
 if __name__ == "__main__":
     main()

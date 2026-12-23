@@ -1,3 +1,4 @@
 requests
 pymongo
 dnspython
+pypdf
