@@ -2558,11 +2558,23 @@ def _extract_image_bytes(data):
                 pass
     return None
 
+_CONTENT_FILTER_RE = re.compile(
+    r"inappropriate input/output|rejected for security|content[_ ]?filter|"
+    r"safety filter|content[_ ]policy|moderation|sensitive content|"
+    r"blocked by.*(?:safety|filter|policy)", re.I)
+
+def _is_content_filter(detail):
+    """Provider safety/content-filter block (normal user error, not an
+    outage): friendly message, stats only, never owner-alert."""
+    return bool(_CONTENT_FILTER_RE.search(detail or ""))
+
 def _image_call(api, prompt, raw_image):
     """One image attempt -> (bytes|None, status, detail).
-    Edit: multipart /images/edits first (OpenAI shape); on shape errors
-    (400/404/405/422/501) retry JSON /images/generations with the photo
-    as data-URL (SenseNova-style reference image). Create: generations."""
+    Edit: JSON /images/generations with the photo as data-URL in "image"
+    FIRST (live-verified SenseNova u1.6-lite shape, ~26s; its multipart
+    /images/edits 400s). Multipart /images/edits only as fallback for
+    other providers on shape errors (400/404/405/422/501).
+    Create: generations. Timeout 180s (generation takes ~30s)."""
     import io, base64
     base = api["base_url"].rstrip("/")
     hdr = {"Authorization": f"Bearer {api['api_key']}"}
@@ -2570,14 +2582,14 @@ def _image_call(api, prompt, raw_image):
     if raw_image:
         data_img, mime = _shrink_image(raw_image, 1536)
         data_url = f"data:{mime};base64,{base64.b64encode(data_img).decode()}"
+        variants.append(("generations-json-ref", lambda: SESSION.post(
+            base + "/images/generations", headers=hdr, timeout=180,
+            json={"model": api["model"], "prompt": prompt, "n": 1,
+                  "image": data_url})))
         variants.append(("edits-multipart", lambda: SESSION.post(
             base + "/images/edits", headers=hdr, timeout=180,
             files={"image": ("photo.jpg", io.BytesIO(data_img), mime)},
             data={"model": api["model"], "prompt": prompt, "n": "1"})))
-        variants.append(("generations-json-ref", lambda: SESSION.post(
-            base + "/images/generations", headers=hdr, timeout=180,
-            json={"model": api["model"], "prompt": prompt, "n": 1,
-                  "image": data_url, "image_url": data_url})))
     else:
         variants.append(("generations", lambda: SESSION.post(
             base + "/images/generations", headers=hdr, timeout=180,
@@ -2598,6 +2610,8 @@ def _image_call(api, prompt, raw_image):
             detail = (err.get("message") if isinstance(err, dict) else err) \
                 or (r.text or "")[:160] or "empty image reply"
             detail = f"{name}: HTTP {status} {detail}"[:220]
+            if _is_content_filter(detail):
+                break  # safety block: other variant would block too
             if status not in (400, 404, 405, 422, 501):
                 break  # auth/rate/server: variant retry won't help
         except Exception as e:
@@ -2624,10 +2638,20 @@ def generate_image_reply(chat_id, user_id, hist_key, prompt, raw_image=None):
                       "Pick a 💬 chat model in Settings → 🤖 Model.")
         return False
     tg("sendChatAction", chat_id=chat_id, action="upload_photo")
-    m = send(chat_id, "🎨 Editing your image… please wait ⏳" if raw_image
-             else "🎨 Creating your image… please wait ⏳")
+    wait_text = ("🎨 Editing your image… please wait ⏳" if raw_image
+                 else "🎨 Creating your image… please wait ⏳")
+    m = send(chat_id, wait_text)
     wait_mid = (m or {}).get("result", {}).get("message_id")
+    # Generation takes ~30s: tick elapsed time on the waiting message.
+    _wait_stop = threading.Event()
+    if wait_mid:
+        def _wait_tick(t_start=time.time()):
+            while not _wait_stop.wait(10):
+                tg("editMessageText", chat_id=chat_id, message_id=wait_mid,
+                   text=f"{wait_text} ({int(time.time() - t_start)}s)")
+        threading.Thread(target=_wait_tick, daemon=True).start()
     last_err = ""
+    failures = []
     for api in attempts[:8]:
         t0 = time.time()
         img, status, detail = _image_call(api, prompt, raw_image)
@@ -2635,6 +2659,7 @@ def generate_image_reply(chat_id, user_id, hist_key, prompt, raw_image=None):
                       user_id=user_id, kind="image",
                       detail="" if img else detail)
         if img:
+            _wait_stop.set()
             import io
             r = SESSION.post(f"{TG}/sendPhoto",
                 data={"chat_id": chat_id,
@@ -2661,8 +2686,16 @@ def generate_image_reply(chat_id, user_id, hist_key, prompt, raw_image=None):
                           "please try again.")
             return False
         last_err = detail
+        failures.append(detail)
+    _wait_stop.set()
     if wait_mid:
         tg("deleteMessage", chat_id=chat_id, message_id=wait_mid)
+    if failures and all(_is_content_filter(f) for f in failures):
+        # Safety-filter block: normal, stats already logged above.
+        # No owner alert, no provider-failure flush.
+        send(chat_id, "⚠️ This request was blocked by the image model's "
+                      "safety filter. Try a different prompt/photo.")
+        return False
     _flush_provider_failures(attempts[0].get("_req_id"))
     owner_alert("Image generation - all models failed", last_err,
                 throttle_key="image|alldown")
@@ -4745,7 +4778,7 @@ def health_server():
     from http.server import BaseHTTPRequestHandler, HTTPServer
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
-            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-2mb")
+            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-imgfix")
         def log_message(self, *a): pass
     HTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), H).serve_forever()
 
