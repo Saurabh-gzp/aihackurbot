@@ -432,8 +432,11 @@ def send_settings(chat_id, user_id, message_id=None):
          "Choose your reply language below. It applies to all your chats with this bot.",
          reply_markup=markup, message_id=message_id)
 
-def send_model_switcher(chat_id, user_id, message_id=None):
-    entries = visible_model_entries()
+def send_model_switcher(chat_id, user_id, message_id=None, page=0):
+    """🤖 Model switcher. Regular users: only models shown to users.
+    Owner: ALL models of every ON provider, hidden ones marked 🔒
+    (owner-only) and selectable. Paginated (owner list can be long)."""
+    entries = switcher_entries(user_id)
     pref = (users.find_one({"user_id": user_id}, {"model_pref": 1}) or {}).get("model_pref")
     if not entries:
         return edit_or_send(chat_id,
@@ -441,24 +444,40 @@ def send_model_switcher(chat_id, user_id, message_id=None):
             reply_markup={"inline_keyboard": [[
                 {"text": "⬅️ Settings", "callback_data": "settings"}]]},
             message_id=message_id)
+    per_page = 10
+    pages = max(1, (len(entries) + per_page - 1) // per_page)
+    page = min(max(page, 0), pages - 1)
     keys = [f"{e['base']}|{e['model']}" for e in entries]
     rows = [[{"text": ("✅ " if pref not in keys else "") + "✨ Auto (default)",
               "callback_data": "model:set:auto"}]]
     pref_entry = next((e for i, e in enumerate(entries)
                        if pref == keys[i]), None)
-    for i, e in enumerate(entries):
-        label = f"{PURPOSE_ICON[e['purpose']]} {e['provider']} • {e['display']}"
+    for i, e in enumerate(entries[page * per_page:(page + 1) * per_page],
+                          start=page * per_page):
+        lock = "🔒 " if e.get("hidden") else ""
+        label = f"{lock}{PURPOSE_ICON[e['purpose']]} {e['provider']} • {e['display']}"
         rows.append([{"text": ("✅ " if pref == keys[i] else "") + label[:55],
                       "callback_data": f"model:set:{i}"}])
+    nav = []
+    if page > 0:
+        nav.append({"text": "⬅️ Prev", "callback_data": f"model:page:{page - 1}"})
+    if page < pages - 1:
+        nav.append({"text": "Next ➡️", "callback_data": f"model:page:{page + 1}"})
+    if nav:
+        rows.append(nav)
     rows.append([{"text": "⬅️ Settings", "callback_data": "settings"}])
     hint = ("\n\n🎨 Image model selected: send a prompt to CREATE an image, "
             "or send a photo with a caption to EDIT it."
             if pref_entry and pref_entry["purpose"] == "image" else "")
+    owner_note = ("\n🔒 = hidden from users, owner-only. You see every model "
+                  "of every ON provider."
+                  if user_id == ADMIN_ID else "")
     edit_or_send(chat_id,
         "🤖 Model\n\nChoose which model answers you. "
         "Auto uses the bot default. If your model is busy, bot falls back automatically.\n"
         "💬 chat · 👁 vision · 🎨 image create/edit · 🎙 voice · 🔊 transcription"
-        + hint,
+        + (f"\n{len(entries)} models • page {page + 1}/{pages}" if pages > 1 else "")
+        + owner_note + hint,
         reply_markup={"inline_keyboard": rows}, message_id=message_id)
 
 def myai_groups(user_id):
@@ -984,6 +1003,7 @@ def record_result(api, ok, status, latency_ms, tokens=None, user_id=None,
             "key": api.get("name"), "model": api.get("model"),
             "ok": bool(ok), "status": status, "kind": kind,
             "latency_ms": int(latency_ms), "tokens": tokens,
+            "detail": str(detail or "")[:300],
             "user_id": user_id})
     except Exception as e:
         print("record_result failed:", scrub(e))
@@ -1397,9 +1417,13 @@ def _build_attempts(all_docs, visible, cap, pref=None, default_name=None,
         return purpose_allows(model_purpose(base, model),
                               model_caps(base, model), cap)
 
+    # pref may be an owner-selected 🔒 hidden model (not primary/visible):
+    # it must count as capable or image/tts/stt routing drops it entirely.
     any_capable = any(model_ok(base, m)
                       for base in order
-                      for m in candidate_models(base)[0] + candidate_models(base)[1])
+                      for m in candidate_models(base)[0]
+                      + candidate_models(base)[1]
+                      + ([pref[1]] if pref and base == pref[0] else []))
     # provider order: user pref, then category default, then priority
     head = []
     if pref and pref[0] in groups:
@@ -1492,12 +1516,18 @@ def ordered_apis(cap="text", user_id=None):
                or {}).get("model_pref")
         if raw and "|" in raw:
             pbase, pmodel = raw.rsplit("|", 1)
-            # hidden/disabled/deleted pref silently = auto
+            # hidden/disabled/deleted pref silently = auto, EXCEPT the
+            # owner may select any model of an ON provider (🔒 hidden
+            # included); all_docs only holds enabled providers.
             entry = next((e for e in visible_models()
                           if e["base"] == pbase and e["model"] == pmodel), None)
-            if entry and purpose_allows(
-                    entry.get("purpose") or detect_purpose(pmodel),
-                    detect_caps(pmodel), cap):
+            purpose = None
+            if entry:
+                purpose = entry.get("purpose") or detect_purpose(pmodel)
+            elif user_id == ADMIN_ID and any(
+                    a["base_url"] == pbase for a in all_docs):
+                purpose = detect_purpose(pmodel)
+            if purpose and purpose_allows(purpose, detect_caps(pmodel), cap):
                 pref = (pbase, pmodel)
     if cap == "image" and not pref:
         # owner-starred default image model (base|model in config)
@@ -1751,6 +1781,90 @@ def visible_model_entries():
             out.append({**e, "provider": provider_name(docs[0]["name"])})
     return out
 
+# Owner sees ALL models of ON providers in the switcher (hidden = 🔒).
+# Fetched /models lists are cached in config (6h) so the switcher does
+# not hit every provider on every open; primary + shown models are
+# always included even if a fetch fails.
+PROVIDER_MODELS_TTL = 6 * 3600
+_switcher_mem = {}  # user_id -> (entries, ts); callback index stability
+
+def _save_provider_models(base, models):
+    if not models:
+        return
+    cache = cfg("provider_models_cache", {}) or {}
+    if not isinstance(cache, dict):
+        cache = {}
+    cache[base] = {"models": list(models), "ts": time.time()}
+    set_cfg("provider_models_cache", cache)
+
+def provider_all_models(base, docs):
+    """Every known model of one provider: primary doc models + shown
+    models + cached/fetched /models list (refreshed when stale)."""
+    cache = cfg("provider_models_cache", {}) or {}
+    hit = cache.get(base) if isinstance(cache, dict) else None
+    models = []
+    if isinstance(hit, dict):
+        models = list(hit.get("models") or [])
+        stale = time.time() - (hit.get("ts") or 0) > PROVIDER_MODELS_TTL
+    else:
+        stale = True
+    if stale and docs:
+        fetched, _err = fetch_models(base, docs[0]["api_key"])
+        if fetched:
+            models = fetched
+            _save_provider_models(base, fetched)
+    out = []
+    for m in [a["model"] for a in docs] + \
+            [e["model"] for e in visible_models() if e["base"] == base] + models:
+        if m and m not in out:
+            out.append(m)
+    return out
+
+def owner_model_entries():
+    """ALL models of every ON (enabled-key) provider, shown first per
+    provider; hidden ones flagged hidden=True (🔒 owner-only)."""
+    docs = list(apis.find({"enabled": True}).sort("priority", 1))
+    groups, order = {}, []
+    for a in docs:
+        if a["base_url"] not in groups:
+            groups[a["base_url"]] = []
+            order.append(a["base_url"])
+        groups[a["base_url"]].append(a)
+    shown = {(e["base"], e["model"]): e for e in visible_models()}
+    out = []
+    for base in order:
+        gdocs = groups[base]
+        provider = provider_name(gdocs[0]["name"])
+        models = provider_all_models(base, gdocs)
+        shown_models = [e["model"] for e in visible_models()
+                        if e["base"] == base and e["model"] in models]
+        ordered = shown_models + [m for m in models if m not in shown_models]
+        for m in ordered:
+            e = shown.get((base, m))
+            out.append({"base": base, "model": m,
+                        "display": e["display"] if e else m,
+                        "purpose": e["purpose"] if e else detect_purpose(m),
+                        "provider": provider, "hidden": e is None})
+    return out
+
+def switcher_entries(user_id):
+    """Models this user may pick: owner = all (🔒 hidden included),
+    regular users = only models shown to users."""
+    if user_id == ADMIN_ID:
+        entries = owner_model_entries()
+    else:
+        entries = [{**e, "hidden": False}
+                   for e in visible_model_entries()]
+    _switcher_mem[user_id] = (entries, time.time())
+    return entries
+
+def cached_switcher_entries(user_id):
+    """Entries as rendered (index-stable for callbacks), else rebuild."""
+    hit = _switcher_mem.get(user_id)
+    if hit and time.time() - hit[1] < 600:
+        return hit[0]
+    return switcher_entries(user_id)
+
 def toggle_visible_model(base, model):
     entries = visible_models()
     if any(e["base"] == base and e["model"] == model for e in entries):
@@ -1850,6 +1964,8 @@ def send_visible_models_screen(chat_id, user_id, prov_name, page=0,
         edit_or_send(chat_id, f"🔍 Fetching models from {provider_name(prov_name)}…",
                      message_id=message_id)
         fetched, err = fetch_models(a["base_url"], a["api_key"])
+        if fetched:
+            _save_provider_models(first["base_url"], fetched)
         models = list(fetched)
         for m in [first["model"]] + [e["model"] for e in visible_models()
                                      if e["base"] == first["base_url"]]:
@@ -2017,6 +2133,7 @@ def send_image_sysprompt(chat_id, message_id=None):
     cur = get_image_system_prompt()
     preview = cur if len(cur) <= 1000 else cur[:1000] + f"\n… ({len(cur)} chars total, first {IMG_SYS_MAX} used)"
     main_on = image_use_main_prompt()
+    enhance_on = image_auto_enhance_on()
     edit_or_send(chat_id,
         "🎨 Image System Prompt\n\n"
         "Image models have no system role — only a prompt field. "
@@ -2025,6 +2142,9 @@ def send_image_sysprompt(chat_id, message_id=None):
         "no text in image').\n\n"
         f"Current: {preview if cur else '(not set)'}\n\n"
         f"Use main chat system prompt for images: {'ON' if main_on else 'OFF'}\n"
+        f"Auto-enhance prompt: {'ON' if enhance_on else 'OFF'} — short prompts "
+        "(<8 words) and safety-filter rejections are expanded by a chat "
+        "model into a detailed prompt, then retried once.\n"
         "⚠️ Main prompt contains persona/format rules — it can break "
         "image generation or trigger the safety filter. Keep OFF unless "
         "you really want it. Prepended text is capped at "
@@ -2035,6 +2155,9 @@ def send_image_sysprompt(chat_id, message_id=None):
             [{"text": f"{'✅' if main_on else '⬜'} Use main system prompt: "
                       f"{'ON' if main_on else 'OFF'}",
               "callback_data": "adm:imgsysmain"}],
+            [{"text": f"{'✅' if enhance_on else '⬜'} 🎨 Auto-enhance prompt: "
+                      f"{'ON' if enhance_on else 'OFF'}",
+              "callback_data": "adm:imgsysenhance"}],
             [{"text": "⬅️ Owner Panel", "callback_data": "adm:panel"}]]},
         message_id=message_id)
 
@@ -2560,8 +2683,15 @@ def user_pref_entry(user_id):
            or {}).get("model_pref")
     if raw and "|" in raw:
         base, model = raw.rsplit("|", 1)
-        return next((e for e in visible_models()
-                     if e["base"] == base and e["model"] == model), None)
+        entry = next((e for e in visible_models()
+                      if e["base"] == base and e["model"] == model), None)
+        if entry:
+            return entry
+        if user_id == ADMIN_ID and apis.find_one(
+                {"base_url": base, "enabled": True}):
+            # 🔒 hidden model selected by owner: still fully usable
+            return {"base": base, "model": model, "display": model,
+                    "purpose": detect_purpose(model), "hidden": True}
     return None
 
 def parse_edit_caption(caption):
@@ -2682,6 +2812,66 @@ def _image_call(api, prompt, raw_image):
             break
     return None, status, detail
 
+def image_auto_enhance_on():
+    """Owner toggle (default ON): expand short / filter-rejected image
+    prompts via a chat model before calling the image model.
+    SenseNova's filter rejects terse prompts ("make a dog" -> 400
+    inappropriate) while detailed ones pass ("a dog running in a park")."""
+    return bool(cfg("image_auto_enhance", True))
+
+ENHANCE_SYSTEM = (
+    "You expand a user's short image prompt into ONE detailed, safe image "
+    "generation prompt. Output ONLY the final prompt: one paragraph, "
+    "English, keep the original subject and meaning exactly, add scene, "
+    "lighting, style and quality detail. No quotes, no explanation, no "
+    "text or watermark in the image unless the user asked for text. "
+    "For an edit instruction, write a clear edit instruction that keeps "
+    "the rest of the photo unchanged.")
+
+def enhance_image_prompt(prompt, editing=False, user_id=None):
+    """Internal chat-model call -> detailed prompt, or None on failure.
+    Best-effort: never alerts owner, never blocks image generation."""
+    try:
+        attempts, seen = [], set()
+        for a in ordered_apis("text", None):  # no BYOK/pref: bot models
+            k = (a["base_url"], a["model"])
+            if k not in seen:
+                seen.add(k); attempts.append(a)
+        kind = "Edit instruction" if editing else "Image prompt"
+        for api in attempts[:3]:
+            t0 = time.time()
+            try:
+                r = SESSION.post(
+                    api["base_url"].rstrip("/") + "/chat/completions",
+                    headers={"Authorization": f"Bearer {api['api_key']}"},
+                    json={"model": api["model"], "messages": [
+                        {"role": "system", "content": ENHANCE_SYSTEM},
+                        {"role": "user",
+                         "content": f"{kind}: {prompt}"}]},
+                    timeout=25)
+                content, _reason = extract_delta(r.json())
+                text = clean_reply(content).strip().strip('"').strip()
+                text = re.sub(r"\s+", " ", text)[:700].strip()
+                ok = (r.status_code == 200 and len(text) >= 20
+                      and not re.match(r"(?i)(sorry|i can'?t|i cannot|"
+                                       r"as an ai)\b", text))
+                record_result(api, ok, r.status_code,
+                              (time.time() - t0) * 1000, user_id=user_id,
+                              kind="image_enhance",
+                              detail=text if ok else f"HTTP {r.status_code}")
+                if ok:
+                    print(f"image prompt enhanced: {prompt!r} -> {text[:200]!r}")
+                    return text
+            except Exception as e:
+                record_result(api, False, 0, (time.time() - t0) * 1000,
+                              user_id=user_id, kind="image_enhance",
+                              detail=scrub(e))
+        if attempts:
+            _discard_provider_failures(attempts[0].get("_req_id"))
+    except Exception as e:
+        print("enhance_image_prompt failed:", scrub(e))
+    return None
+
 def generate_image_reply(chat_id, user_id, hist_key, prompt, raw_image=None):
     """🎨 Create (prompt) or edit (photo+prompt) via image-purpose models.
     Waiting message while generating; friendly error; owner alert only
@@ -2718,8 +2908,26 @@ def generate_image_reply(chat_id, user_id, hist_key, prompt, raw_image=None):
     # Image API has no system role: owner image style/instructions (and,
     # only if owner enabled it, main chat prompt) ride inside the prompt.
     # Caption/history below keep the user's original prompt.
-    eff_prompt = effective_image_prompt(prompt)
+    # Auto-enhance (owner toggle, default ON): SenseNova-style filters
+    # reject terse prompts, so short prompts are expanded first, and a
+    # filter rejection triggers one expand-and-retry on the same model.
+    _enhance_tried = False
+    def _enhanced_eff_prompt():
+        nonlocal _enhance_tried
+        _enhance_tried = True
+        enhanced = enhance_image_prompt(prompt, editing=bool(raw_image),
+                                        user_id=user_id)
+        if not enhanced:  # enhance failed: detail suffix still helps
+            enhanced = prompt.rstrip(".") + \
+                ", detailed, high quality, natural lighting"
+            print(f"image prompt suffix fallback: {enhanced[:200]!r}")
+        return effective_image_prompt(enhanced)
+    if image_auto_enhance_on() and len(prompt.split()) < 8:
+        eff_prompt = _enhanced_eff_prompt()
+    else:
+        eff_prompt = effective_image_prompt(prompt)
     for api in attempts[:8]:
+      for _retry in range(2):
         t0 = time.time()
         img, status, detail = _image_call(api, eff_prompt, raw_image)
         record_result(api, bool(img), status, (time.time() - t0) * 1000,
@@ -2754,6 +2962,11 @@ def generate_image_reply(chat_id, user_id, hist_key, prompt, raw_image=None):
             return False
         last_err = detail
         failures.append(detail)
+        if (_retry == 0 and _is_content_filter(detail)
+                and image_auto_enhance_on() and not _enhance_tried):
+            eff_prompt = _enhanced_eff_prompt()
+            continue  # retry same model once with expanded prompt
+        break
     _wait_stop.set()
     if wait_mid:
         tg("deleteMessage", chat_id=chat_id, message_id=wait_mid)
@@ -3606,27 +3819,35 @@ def handle_callback(cb):
             return edit_or_send(chat_id, "✍️ Type the model name:", message_id=mid)
         return
     if data == "model" or data.startswith("model:"):
+        parts = data.split(":")
+        if len(parts) >= 3 and parts[1] == "page" and parts[2].isdigit():
+            tg("answerCallbackQuery", callback_query_id=cb["id"])
+            return send_model_switcher(chat_id, user_id, message_id=mid,
+                                       page=int(parts[2]))
         _toast = None
-        _arg = data.split(":", 2)[2] if data.count(":") >= 2 else ""
+        _arg = parts[2] if len(parts) >= 3 else ""
         if _arg.isdigit():
-            _entries = visible_model_entries()
+            _entries = cached_switcher_entries(user_id)
             if int(_arg) < len(_entries):
                 _e = _entries[int(_arg)]
-                _toast = (f"{PURPOSE_ICON[_e['purpose']]} {_e['display']} selected"
-                          + (" — send a prompt to create, photo+caption to edit"
-                             if _e["purpose"] == "image" else ""))[:190]
+                if not (_e.get("hidden") and user_id != ADMIN_ID):
+                    _toast = (f"{PURPOSE_ICON[_e['purpose']]} {_e['display']} selected"
+                              + (" — send a prompt to create, photo+caption to edit"
+                                 if _e["purpose"] == "image" else ""))[:190]
         tg("answerCallbackQuery", callback_query_id=cb["id"],
            **({"text": _toast} if _toast else {}))
         if data == "model":
             return send_model_switcher(chat_id, user_id, message_id=mid)
-        arg = data.split(":", 2)[2] if data.count(":") >= 2 else ""
+        arg = _arg
         if arg == "auto":
             users.update_one({"user_id": user_id},
                              {"$set": {"user_id": user_id, "model_pref": None}}, upsert=True)
         elif arg.isdigit():
-            entries = visible_model_entries()
+            entries = cached_switcher_entries(user_id)
             if int(arg) < len(entries):
                 e = entries[int(arg)]
+                if e.get("hidden") and user_id != ADMIN_ID:
+                    return send_model_switcher(chat_id, user_id, message_id=mid)
                 users.update_one({"user_id": user_id},
                     {"$set": {"user_id": user_id,
                               "model_pref": f"{e['base']}|{e['model']}"}}, upsert=True)
@@ -3749,6 +3970,9 @@ def handle_callback(cb):
             send_image_sysprompt(chat_id, message_id=mid)
         elif action == "imgsysmain":
             set_cfg("image_use_main_prompt", not image_use_main_prompt())
+            send_image_sysprompt(chat_id, message_id=mid)
+        elif action == "imgsysenhance":
+            set_cfg("image_auto_enhance", not image_auto_enhance_on())
             send_image_sysprompt(chat_id, message_id=mid)
         elif action == "stats":
             edit_or_send(chat_id, stats_text(),
@@ -4863,7 +5087,7 @@ def health_server():
     from http.server import BaseHTTPRequestHandler, HTTPServer
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
-            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-imgsys")
+            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-ownermodels")
         def log_message(self, *a): pass
     HTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), H).serve_forever()
 
