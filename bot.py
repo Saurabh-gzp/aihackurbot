@@ -54,9 +54,31 @@ LANGUAGES = {
 }
 DEFAULT_LANG = "en"
 
+FORMAT_RULES = (
+    "[Formatting rules — these control ONLY the output format. The persona, "
+    "content and behaviour instructions above still fully apply, but any "
+    "output-format markers/tags in them are overridden by these rules]\n"
+    "- IGNORE any format markers or tags in the instructions above (such as "
+    "<R>, </R>, <response>, JSON wrappers or similar). Never output <R> or any "
+    "such tag/marker, not even at line starts. Reply in plain "
+    "Telegram-friendly Markdown only.\n"
+    "- Short paragraphs, blank line between them.\n"
+    "- NEVER use Markdown tables (no | pipe | rows |). Use bullet lists instead: "
+    "'- **Name** — description' per line.\n"
+    "- Headings: use **Bold heading** on its own line (or ## heading). No HTML tags, "
+    "no markers like <R>, <response> or <answer> anywhere in the reply.\n"
+    "- Code: ALWAYS in fenced blocks with the language, e.g. ```python ... ```. "
+    "Never use triple single-quotes for code, never dump raw code as plain text. "
+    "Short names/commands/values in `inline code`.\n"
+    "- Lists with '- ' or '1. '; bold with **text**, italic with *text*, "
+    "links as [text](https://example.com).\n"
+    "- Keep formatting light for short answers: plain sentences, no headings or "
+    "lists unless they genuinely help. No excessive emoji."
+)
+
 def system_prompt(lang):
     rule = LANGUAGES.get(lang, LANGUAGES[DEFAULT_LANG])[1]
-    return f"{get_system_prompt()}\n\n{rule}"
+    return f"{get_system_prompt()}\n\n{rule}\n\n{FORMAT_RULES}"
 
 _lang_cache = {}
 def user_lang(user_id):
@@ -128,24 +150,111 @@ def tg(method, **kw):
         return r
     return {}
 
+_STRAY_TAG_RE = re.compile(
+    r"</?\s*(?:R|response|answer|output|result|reply|final|final_answer|"
+    r"assistant|system|user|human)\s*/?>|<\|[^|>]{1,30}\|>", re.I)
+
+def _strip_stray_tags(text):
+    """Remove model artifact tags (<R>, <response>, <|im_end|>...) outside
+    fenced code blocks, where such text may be legitimate code."""
+    parts = re.split(r"(```[^\n]*\n.*?(?:```|\Z)|~~~[^\n]*\n.*?(?:~~~|\Z)"
+                     r"|'''[^\n]*\n.*?(?:'''|\Z))", text, flags=re.S)
+    return "".join(part if i % 2 else _STRAY_TAG_RE.sub("", part)
+                   for i, part in enumerate(parts))
+
+def _table_cells(line):
+    s = line.strip()
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|") and not s.endswith("\\|"):
+        s = s[:-1]
+    return [c.strip().replace("\\|", "|") for c in re.split(r"(?<!\\)\|", s)]
+
+def _is_table_row(line):
+    s = line.strip()
+    return s.startswith("|") and s.count("|") >= 2
+
+def _is_table_sep(line):
+    cells = [c for c in _table_cells(line) if c]
+    return bool(cells) and all(re.fullmatch(r":?-{2,}:?", c.replace(" ", ""))
+                               for c in cells)
+
+def _tables_to_bullets(text):
+    """Telegram HTML has no tables: turn Markdown tables into bullet lines.
+    Header row dropped, each row -> '• **First** — rest · rest'."""
+    out, lines, i = [], text.split("\n"), 0
+    while i < len(lines):
+        if not _is_table_row(lines[i]):
+            out.append(lines[i]); i += 1; continue
+        group = []
+        while i < len(lines) and _is_table_row(lines[i]):
+            group.append(lines[i]); i += 1
+        if len(group) > 1 and _is_table_sep(group[1]):
+            group = group[2:]  # header + separator
+        else:
+            group = [g for g in group if not _is_table_sep(g)]
+        for row in group:
+            cells = [c for c in _table_cells(row)]
+            while cells and not cells[0]:
+                cells.pop(0)
+            if not cells:
+                continue
+            first = re.sub(r"^\*\*(.*)\*\*$", r"\1", cells[0])
+            first = re.sub(r"^__(.*)__$", r"\1", first)
+            rest = " · ".join(c for c in cells[1:] if c)
+            out.append(f"• **{first}** — {rest}" if rest else f"• **{first}**")
+    return "\n".join(out)
+
 def md_to_html(text):
-    t = html.escape(text)
+    if not text:
+        return ""
     stash = []
     def keep(html_frag):
         stash.append(html_frag)
         return f"\x00{len(stash)-1}\x00"
-    # Code first, stashed away so ** / * / links inside code stay literal
-    t = re.sub(r"```[ \t]*(\w*)[ \t]*\n?(.*?)```",
-               lambda m: keep(f'<pre><code class="language-{m.group(1) or "text"}">{m.group(2).strip()}</code></pre>'),
-               t, flags=re.S)
+    def code_frag(lang, code):
+        lang = re.sub(r"[^\w+-]", "", lang or "") or "text"
+        return keep(f'<pre><code class="language-{lang}">'
+                    f'{html.escape(code.strip("\n"))}</code></pre>')
+    t = text
+    # Fenced code first (``` / ~~~ / '''), stashed so formatting inside stays
+    # literal and hashtags/HTML in code are never linkified or parsed.
+    for fence in ("```", "~~~", "'''"):
+        t = re.sub(re.escape(fence) + r"[ \t]*([\w+-]*)[^\n]*\n(.*?)" + re.escape(fence),
+                   lambda m: code_frag(m.group(1), m.group(2)), t, flags=re.S)
+    t = re.sub(r"```([^`\n]+)```", lambda m: code_frag("text", m.group(1)), t)
+    # Unclosed fence (streaming partial / truncated reply): rest is code.
+    t = re.sub(r"(?:```|~~~|''')[ \t]*([\w+-]*)[^\n]*\n(.*)\Z",
+               lambda m: code_frag(m.group(1), m.group(2)), t, flags=re.S)
+    t = _strip_stray_tags(t)
+    t = _tables_to_bullets(t)
+    t = re.sub(r"^[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*$", "────────────", t, flags=re.M)
+    t = re.sub(r"^([ \t]*)[-*][ \t]+", r"\1• ", t, flags=re.M)
+    t = html.escape(t)
     t = re.sub(r"`([^`\n]+)`", lambda m: keep(f"<code>{m.group(1)}</code>"), t)
     t = re.sub(r"\[([^\]\n]+)\]\((https?://[^\s)]+)\)",
                lambda m: f'<a href="{m.group(2)}">{m.group(1)}</a>', t)
-    t = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", t, flags=re.S)
+    t = re.sub(r"\*\*\*([^\n]+?)\*\*\*", r"<b><i>\1</i></b>", t)
+    t = re.sub(r"\*\*([^\n]+?)\*\*", r"<b>\1</b>", t)
+    t = re.sub(r"__([^\n]+?)__", r"<b>\1</b>", t)
     t = re.sub(r"~~([^~\n]+)~~", r"<s>\1</s>", t)
     t = re.sub(r"(?<!\w)\*([^\*\n]+)\*(?!\w)", r"<i>\1</i>", t)
-    t = re.sub(r"^#{1,6} (.+?)\s*#*$", r"<b>\1</b>", t, flags=re.M)
-    t = re.sub(r"^&gt; (.+)$", r"<blockquote>\1</blockquote>", t, flags=re.M)
+    t = re.sub(r"(?<!\w)_([^_\n]+)_(?!\w)", r"<i>\1</i>", t)
+    t = re.sub(r"^#{1,6}[ \t]+(.+?)[ \t]*#*$",
+               lambda m: "<b>" + re.sub(r"</?b>", "", m.group(1)) + "</b>",
+               t, flags=re.M)
+    # Merge consecutive > lines into one blockquote.
+    out, quote = [], []
+    for line in t.split("\n"):
+        m = re.match(r"^&gt;[ \t]?(.*)$", line)
+        if m:
+            quote.append(m.group(1)); continue
+        if quote:
+            out.append("<blockquote>" + "\n".join(quote) + "</blockquote>"); quote = []
+        out.append(line)
+    if quote:
+        out.append("<blockquote>" + "\n".join(quote) + "</blockquote>")
+    t = "\n".join(out)
     return re.sub(r"\x00(\d+)\x00", lambda m: stash[int(m.group(1))], t)
 
 def split_chunks(text, limit=3900):
@@ -156,8 +265,12 @@ def split_chunks(text, limit=3900):
                   rest.rfind(" ", 0, limit))
         if cut < limit // 2:
             cut = limit
-        chunks.append(rest[:cut].rstrip())
-        rest = rest[cut:].lstrip("\n ")
+        chunk, rest = rest[:cut].rstrip(), rest[cut:].lstrip("\n ")
+        fences = re.findall(r"^```[ \t]*([\w+-]*)", chunk, flags=re.M)
+        if len(fences) % 2:  # split inside a code block: close + reopen
+            chunk += "\n```"
+            rest = f"```{fences[-1]}\n" + rest
+        chunks.append(chunk)
     if rest:
         chunks.append(rest)
     return chunks or [text]
@@ -898,15 +1011,28 @@ def split_thinking(text):
     return think, t.strip()
 
 def clean_reply(text):
-    """Strip thinking/reasoning blocks from model output."""
+    """Strip thinking blocks, artifact tags and whole-reply fence wrappers
+    from model output. Code-block contents are never touched."""
     if not text:
         return text
-    t = re.sub(r"<think>.*?</think>", "", text, flags=re.S | re.I)
-    t = re.sub(r"<thinking>.*?</thinking>", "", t, flags=re.S | re.I)
-    t = re.sub(r"<reasoning>.*?</reasoning>", "", t, flags=re.S | re.I)
-    t = re.sub(r"^\s*<R>\s*", "", t)
-    t = re.sub(r"^\s*(Thinking|Reasoning):.*?\n\n", "", t, flags=re.S | re.I, count=1) \
-        if t.lstrip().lower().startswith(("thinking:", "reasoning:")) else t
+    t = text.strip()
+    for tag in ("think", "thinking", "reasoning"):
+        t = re.sub(rf"<{tag}>.*?</{tag}>", "", t, flags=re.S | re.I)
+    # Normalize ''' / ~~~ fences to ``` so renderer + file extraction work.
+    t = re.sub(r"(?:'''|~~~)[ \t]*([\w+-]*)[^\n]*\n(.*?)\n?(?:'''|~~~)",
+               lambda m: f"```{m.group(1)}\n{m.group(2)}\n```", t, flags=re.S)
+    # Whole reply wrapped in one fence: unwrap prose wrappers, keep real code.
+    m = re.fullmatch(r"```[ \t]*([\w+-]*)[ \t]*\n(.*)\n?```", t, flags=re.S)
+    if m and t.count("```") == 2 and m.group(1).lower() in \
+            ("", "markdown", "md", "text", "txt", "plain"):
+        t = m.group(2).strip()
+    t = _strip_stray_tags(t)
+    if t.lstrip().lower().startswith(("thinking:", "reasoning:")):
+        t = re.sub(r"^\s*(Thinking|Reasoning):.*?\n\n", "", t,
+                   flags=re.S | re.I, count=1)
+    if len(re.findall(r"^```", t, flags=re.M)) % 2:  # unclosed fence
+        t += "\n```"
+    t = re.sub(r"\n{3,}", "\n\n", t)
     return t.strip()
 
 # ---------- Owner-only API management (any OpenAI-compatible provider) ----------
@@ -2683,7 +2809,7 @@ def health_server():
     from http.server import BaseHTTPRequestHandler, HTTPServer
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
-            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-model-fallback")
+            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-format-fix")
         def log_message(self, *a): pass
     HTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), H).serve_forever()
 
