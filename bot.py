@@ -1041,7 +1041,8 @@ def detect_caps(model):
                             "claude", "gemini", "grok", "llama-4", "llama-3.2", "deepseek-vl",
                             "llava", "qwen2-vl", "qwen2.5-vl", "qwen3-vl", "pixtral",
                             "command-a-plus", "command-a-vision", "aya-vision",
-                            "multimodal", "omni", "kimi-vl", "glm-4v", "minicpm-v")):
+                            "multimodal", "omni", "kimi-vl", "glm-4v", "minicpm-v",
+                            "qwen4", "qwen3.8", "gemma-4", "gemma-3", "llama-4")):
         caps.add("vision")
     if any(k in m for k in ("whisper", "transcribe", "stt", "speech-to-text", "asr",
                             "parakeet", "canary")):
@@ -3027,7 +3028,7 @@ def health_server():
     from http.server import BaseHTTPRequestHandler, HTTPServer
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
-            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-antispam")
+            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-vision-fix")
         def log_message(self, *a): pass
     HTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), H).serve_forever()
 
