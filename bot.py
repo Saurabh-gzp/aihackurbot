@@ -194,6 +194,41 @@ def send_myai_detail(chat_id, user_id, name, message_id=None):
             [{"text": "⬅️ My AI", "callback_data": "myai"}]]},
         message_id=message_id)
 
+
+def _as_text(v):
+    """Universal content extractor: str / list of parts / dict (all providers)."""
+    if not v:
+        return ""
+    if isinstance(v, str):
+        return v
+    if isinstance(v, list):
+        out = []
+        for p in v:
+            if isinstance(p, str):
+                out.append(p)
+            elif isinstance(p, dict):
+                out.append(p.get("text") or p.get("content") or "")
+        return "".join(out)
+    if isinstance(v, dict):
+        return v.get("text") or v.get("content") or ""
+    return str(v)
+
+def extract_delta(payload):
+    """(content, reasoning) from any OpenAI-compatible stream chunk:
+    OpenAI, DeepSeek, Gemini, Claude-compat, Cohere, Qwen, Groq, OpenRouter..."""
+    try:
+        choice = (payload.get("choices") or [{}])[0]
+    except Exception:
+        return "", ""
+    d = choice.get("delta") or choice.get("message") or {}
+    content = _as_text(d.get("content")) or _as_text(choice.get("text")) or _as_text(d.get("refusal"))
+    reason = (_as_text(d.get("reasoning_content")) or _as_text(d.get("reasoning"))
+              or _as_text(d.get("thinking")) or _as_text(d.get("thought")))
+    if not reason and isinstance(d.get("reasoning_details"), list):
+        reason = "".join(_as_text(x.get("text") if isinstance(x, dict) else x)
+                         for x in d["reasoning_details"])
+    return content, reason
+
 STOPPED = set()
 
 def ai_stream(chat_id, user_id, text):
@@ -223,9 +258,7 @@ def ai_stream(chat_id, user_id, text):
                     if payload == b"[DONE]":
                         break
                     try:
-                        d = json.loads(payload)["choices"][0]["delta"]
-                        delta = d.get("content") or ""
-                        reason = d.get("reasoning_content") or d.get("reasoning") or ""
+                        delta, reason = extract_delta(json.loads(payload))
                     except Exception:
                         continue
                     if reason:
@@ -273,7 +306,7 @@ def ai_reply(user_id, text):
                 json={"model": api["model"], "messages": fit_history(list(msgs), api.get("context_length"))},
                 timeout=120)
             data = r.json()
-            reply = clean_reply(data["choices"][0]["message"].get("content") or "")
+            reply = clean_reply(extract_delta(data)[0])
             if reply:
                 history.insert_many([
                     {"user_id": user_id, "role": "user", "content": text, "ts": time.time()},
@@ -295,9 +328,11 @@ def detect_caps(model):
     """Guess capabilities from model name. Owner can override in panel."""
     m = (model or "").lower()
     caps = {"text"}
-    if any(k in m for k in ("vision", "vl", "gpt-4o", "gpt-5", "claude", "gemini",
-                            "llava", "qwen2-vl", "qwen2.5-vl", "pixtral", "command-a-plus",
-                            "command-a-vision", "aya-vision", "multimodal", "omni")):
+    if any(k in m for k in ("vision", "vl", "gpt-4o", "gpt-4.1", "gpt-5", "o1", "o3", "o4",
+                            "claude", "gemini", "grok", "llama-4", "llama-3.2", "deepseek-vl",
+                            "llava", "qwen2-vl", "qwen2.5-vl", "qwen3-vl", "pixtral",
+                            "command-a-plus", "command-a-vision", "aya-vision",
+                            "multimodal", "omni", "kimi-vl", "glm-4v", "minicpm-v")):
         caps.add("vision")
     if any(k in m for k in ("whisper", "transcribe", "stt", "speech-to-text", "asr",
                             "parakeet", "canary")):
@@ -415,6 +450,8 @@ def fetch_models(base_url, api_key):
         models = []
         for it in items:
             mid = it.get("id") or it.get("name") if isinstance(it, dict) else str(it)
+            if mid:
+                mid = mid[7:] if mid.startswith("models/") else mid
             if mid and mid not in models:
                 models.append(mid)
         if models:
@@ -429,12 +466,15 @@ def test_api(base_url, api_key, model):
     try:
         r = requests.post(base_url.rstrip("/") + "/chat/completions",
             headers={"Authorization": f"Bearer {api_key}"},
-            json={"model": model, "max_tokens": 100,
+            json={"model": model,
                   "messages": [{"role": "user", "content": "Reply with exactly: OK"}]},
             timeout=90)
         data = r.json()
-        reply = clean_reply(data["choices"][0]["message"].get("content") or "")
-        return (True, reply[:120]) if reply else (False, "empty reply")
+        content, reason = extract_delta(data)
+        reply = clean_reply(content)
+        if reply or reason:
+            return True, (reply or reason)[:120]
+        return False, "empty reply"
     except Exception as e:
         try:
             err = data.get("error", {})
@@ -850,7 +890,7 @@ def handle(msg):
                     r = requests.post(api["base_url"].rstrip("/") + "/chat/completions",
                         headers={"Authorization": f"Bearer {api['api_key']}"},
                         json={"model": api["model"], "messages": msgs}, timeout=120)
-                    reply = clean_reply(r.json()["choices"][0]["message"].get("content") or "")
+                    reply = clean_reply(extract_delta(r.json())[0])
                     if reply:
                         send(chat_id, reply); done = True; break
                 except Exception:
@@ -866,14 +906,15 @@ def handle(msg):
             return send(chat_id, tr(user_id, "file_type"))
         if doc.get("file_size", 0) > 200000:
             return send(chat_id, tr(user_id, "file_big"))
-        u = users.find_one({"user_id": user_id}) or {}
-        if u.get("prompt_count", 0) >= free_limit() and not is_member(user_id):
-            return send_join(chat_id, user_id)
-        users.update_one({"user_id": user_id}, {"$inc": {"prompt_count": 1}})
+        if user_id != ADMIN_ID:
+            u = users.find_one({"user_id": user_id}) or {}
+            if u.get("prompt_count", 0) >= free_limit() and not is_member(user_id) and not user_apis.find_one({"user_id": user_id, "enabled": True}):
+                return send_join(chat_id, user_id)
+            users.update_one({"user_id": user_id}, {"$inc": {"prompt_count": 1}})
         tg("sendChatAction", chat_id=chat_id, action="typing")
         try:
             f = tg("getFile", file_id=doc["file_id"])["result"]
-            content = requests.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{f['file_path']}", timeout=30).text[:12000]
+            content = requests.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{f['file_path']}", timeout=30).text
             q = (msg.get("caption") or "Summarize this file and give the main points.").strip()
             send(chat_id, ai_reply(user_id, f"{q}\n\n--- FILE ---\n{content}"))
         except Exception as e:
@@ -1132,7 +1173,7 @@ def handle_callback(cb):
     if data == "me":
         tg("answerCallbackQuery", callback_query_id=cb["id"])
         u = users.find_one({"user_id": user_id}) or {}
-        member = "✅ Channel member — unlimited chat" if user_id == ADMIN_ID or is_member(user_id) else f"🎁 Free prompts: {u.get('prompt_count',0)}/{free_limit()} use hue"
+        member = "✅ Channel member" if user_id == ADMIN_ID or is_member(user_id) else "👤 Standard user"
         return edit_or_send(chat_id,
             f"👤 **My Profile**\n\n"
             f"• Name: {u.get('name','')}\n• ID: `{user_id}`\n"
