@@ -790,7 +790,7 @@ def _gen_release(user_id, token):
             if not slots:
                 _GEN_ACTIVE.pop(user_id, None)
 
-_GEN_CMDS = ()
+_GEN_CMDS = ("/create",)
 def _is_generation_msg(msg, text):
     if (msg.get("photo") or msg.get("document") or msg.get("voice")
             or msg.get("audio") or msg.get("video") or msg.get("animation")
@@ -2595,9 +2595,10 @@ def maybe_voice_reply(chat_id, user_id, reply):
         print("voice reply skip:", scrub(e))
 
 # ---------- Media handling: photo / album / video / sticker / files ----------
-def _media_gate(chat_id, user_id):
+def _media_gate(chat_id, user_id, count=True):
     """Ban/maintenance/free-limit gate shared by all media paths.
-    Returns True if blocked (message already sent). Counts 1 prompt."""
+    Returns True if blocked (message already sent). Counts 1 prompt
+    unless count=False (peek only, e.g. before asking for a prompt)."""
     if user_id == ADMIN_ID:
         return False
     u = users.find_one({"user_id": user_id}) or {}
@@ -2607,7 +2608,8 @@ def _media_gate(chat_id, user_id):
         send(chat_id, tr(user_id, "maintenance")); return True
     if u.get("prompt_count", 0) >= free_limit() and not unlimited(user_id):
         send_join(chat_id, user_id); return True
-    count_prompt(user_id)
+    if count:
+        count_prompt(user_id)
     return False
 
 class FileTooLarge(Exception):
@@ -2763,6 +2765,13 @@ def parse_edit_caption(caption):
     m = re.match(r"^edit\s*(?:[:\-]\s*|\s+)(.+)$", (caption or "").strip(),
                  flags=re.I | re.S)
     return m.group(1).strip() if m and m.group(1).strip() else None
+
+def parse_create_command(text):
+    """'/create a dog' -> 'a dog'; '/create' -> ''; else None.
+    In command menu ("Create image"); not in help text."""
+    m = re.match(r"^/create(?:@aihackurbot)?(?:\s+(.+))?$",
+                 (text or "").strip(), flags=re.I | re.S)
+    return (m.group(1) or "").strip() if m else None
 
 def image_model_available(user_id=None):
     """Any usable image-purpose model? (selected / ⭐ default / shown /
@@ -3775,11 +3784,31 @@ def handle(msg):
     if cmd0 == "/reset":
         history.delete_many({"user_id": hist_key})
         return send(chat_id, tr(user_id, "cleared"))
-    if text.startswith("/") and user_id == ADMIN_ID:
-        return admin_cmd(chat_id, text)
     if cmd0 == "/cancel":
         clear_state(user_id)
         return send(chat_id, "❌ Cancelled.")
+    create_prompt = parse_create_command(text)
+    if create_prompt is not None:
+        if not create_prompt:
+            if _media_gate(chat_id, user_id, count=False):
+                return
+            set_state(user_id, step="create_prompt")
+            return send(chat_id, "🎨 Send the prompt — /cancel to stop.")
+        clear_state(user_id)
+        if _media_gate(chat_id, user_id):
+            return
+        return generate_image_reply(chat_id, user_id, hist_key,
+                                    create_prompt)
+    st = get_state(user_id)
+    if st.get("step") == "create_prompt" and not text.startswith("/"):
+        clear_state(user_id)
+        if time.time() - (st.get("updated_at") or 0) <= 3600:
+            if _media_gate(chat_id, user_id):
+                return
+            return generate_image_reply(chat_id, user_id, hist_key, text)
+        # stale (>1h): fall through to normal chat
+    if text.startswith("/") and user_id == ADMIN_ID:
+        return admin_cmd(chat_id, text)
     if text.startswith("/"):
         return send(chat_id, "❓ Unknown command. See /help.")
     if handle_myai_text(msg):
@@ -5364,7 +5393,7 @@ def health_server():
     from http.server import BaseHTTPRequestHandler, HTTPServer
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
-            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-nocaps")
+            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-create")
         def log_message(self, *a): pass
     HTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), H).serve_forever()
 
@@ -5413,6 +5442,7 @@ def main():
         {"command": "me", "description": "My profile"},
         {"command": "export", "description": "Download chat history"},
         {"command": "help", "description": "Help"},
+        {"command": "create", "description": "Create image"},
     ])
     tg("setMyDescription", description="Uncensored AI")
     tg("setMyShortDescription", short_description="Uncensored AI")
