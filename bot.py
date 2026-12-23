@@ -600,7 +600,7 @@ def _gen_release(user_id, token):
             if not slots:
                 _GEN_ACTIVE.pop(user_id, None)
 
-_GEN_CMDS = ("/imagine", "/speak")
+_GEN_CMDS = ("/speak",)
 def _is_generation_msg(msg, text):
     if (msg.get("photo") or msg.get("document") or msg.get("voice")
             or msg.get("audio") or msg.get("video") or msg.get("animation")
@@ -652,7 +652,7 @@ def callback_entry(cb):
     uid = (cb.get("from") or {}).get("id")
     data = cb.get("data", "")
     chat_id = ((cb.get("message") or {}).get("chat") or {}).get("id")
-    if data in ("regen", "imgregen"):  # generation callbacks: message limits
+    if data == "regen":  # generation callbacks: message limits
         allowed, wait, level = spam_check(uid, "msg")
         if not allowed:
             tg("answerCallbackQuery", callback_query_id=cb["id"])
@@ -1061,9 +1061,8 @@ def ai_reply(user_id, text, hist_key=None, store=True):
 
 
 # ---------- Model capabilities & category defaults ----------
-CAPS = ["text", "vision", "audio", "image", "voice", "video"]
-CAP_ICON = {"text": "💬 Text", "vision": "📷 Vision", "audio": "🎧 Audio",
-            "image": "🖼 Image Gen", "voice": "🔊 Voice Gen", "video": "🎬 Video"}
+CAPS = ["text", "vision", "audio", "voice", "video"]
+CAP_ICON = {"text": "💬 Text", "vision": "📷 Vision", "audio": "🎧 Audio", "voice": "🔊 Voice Gen", "video": "🎬 Video"}
 
 def detect_caps(model):
     """Guess capabilities from model name. Owner can override in panel."""
@@ -1079,9 +1078,6 @@ def detect_caps(model):
     if any(k in m for k in ("whisper", "transcribe", "stt", "speech-to-text", "asr",
                             "parakeet", "canary")):
         caps = {"audio"}
-    if any(k in m for k in ("dall-e", "gpt-image", "imagen", "flux", "stable-diffusion",
-                            "sdxl", "midjourney", "image-gen", "seedream", "nano-banana")):
-        caps = {"image"}
     if any(k in m for k in ("tts", "text-to-speech", "eleven", "voice", "speech",
                             "orpheus", "kokoro", "playht")):
         caps = {"voice"}
@@ -1092,7 +1088,7 @@ def detect_caps(model):
     return sorted(caps)
 
 def api_caps(a):
-    return a.get("caps") or detect_caps(a.get("model", ""))
+    return [c for c in (a.get("caps") or detect_caps(a.get("model", ""))) if c in CAP_ICON]
 
 def _stamp_attempts(attempts, req_id):
     """Stamp each attempt with request id + provider attempt total + model
@@ -1946,7 +1942,7 @@ def count_prompt(user_id):
 STRINGS = {
  "en": {
   "welcome": "👋 **Welcome, {name}**\n\n🤖 **Uncensored AI**\nYour personal AI assistant on Telegram.\n\n💬 Chat  •  📷 Photos  •  📄 Files  •  🎙 Voice\n\nType your question below 👇",
-  "help": "❓ **Help**\n\n💬 **Chat** — type any question\n📷 **Photo/Video** — send with your question\n📄 **File** — send pdf/docx/txt/code for a summary\n🎙 **Voice** — send a voice message\n🔍 **Inline** — `@aihackurbot question` in any chat\n🔌 **My AI** — Settings → add your own API\n\n⌨️ /start  /settings  /me  /export  /reset\n🎨 /imagine prompt   🔊 /speak text",
+  "help": "❓ **Help**\n\n💬 **Chat** — type any question\n📷 **Photo/Video** — send with your question\n📄 **File** — send pdf/docx/txt/code for a summary\n🎙 **Voice** — send a voice message\n🔍 **Inline** — `@aihackurbot question` in any chat\n🔌 **My AI** — Settings → add your own API\n\n⌨️ /start  /settings  /me  /export  /reset\n🔊 /speak text",
   "join": "🔒 Your free limit is over ({limit} prompts).\n\nTo continue the conversation, join our channel:\n📢 {channel}\n\nAfter joining, tap the ✅ I Joined button.",
   "joined_ok": "✅ Welcome! You can chat unlimited now. Send your message 👇",
   "chat_start": "💬 **Let's get started!**\n\nType your question and send it — I'll reply right away. 👇",
@@ -1995,44 +1991,6 @@ def send_help(chat_id, user_id, message_id=None):
         rows.append([{"text": "👑 Admin Panel", "callback_data": "adm:panel", "style": "success"}])
     edit_or_send(chat_id, text, reply_markup={"inline_keyboard": rows}, message_id=message_id)
 
-
-IMG_SIZES = {"square": "1024x1024", "wide": "1792x1024", "tall": "1024x1792"}
-def generate_image(chat_id, user_id, prompt, size="square"):
-    """Returns 'ok' | 'no_api' | 'failed' so caller can message clearly."""
-    apis_list = [a for a in ordered_apis("image", user_id) if "image" in api_caps(a)]
-    if not apis_list:
-        return "no_api"
-    markup = {"inline_keyboard": [[
-        {"text": "🔄 Regenerate", "callback_data": "imgregen", "style": "primary"}]]}
-    for api in apis_list:
-        t0 = time.time()
-        try:
-            r = SESSION.post(api["base_url"].rstrip("/") + "/images/generations",
-                headers={"Authorization": f"Bearer {api['api_key']}"},
-                json={"model": api["model"], "prompt": prompt, "n": 1,
-                      "size": IMG_SIZES.get(size, IMG_SIZES["square"])}, timeout=180)
-            item = (r.json().get("data") or [{}])[0]
-            ok = bool(item.get("url") or item.get("b64_json"))
-            record_result(api, ok, r.status_code, (time.time()-t0)*1000,
-                          user_id=user_id, kind="image",
-                          detail="" if ok else scrub(r.text[:200]))
-            if item.get("url"):
-                tg("sendPhoto", chat_id=chat_id, photo=item["url"],
-                   caption=f"🖼 {prompt[:200]}", reply_markup=markup)
-                return "ok"
-            if item.get("b64_json"):
-                import io, base64, json as _json
-                SESSION.post(f"{TG}/sendPhoto",
-                    data={"chat_id": chat_id, "caption": f"🖼 {prompt[:200]}",
-                          "reply_markup": _json.dumps(markup)},
-                    files={"photo": ("image.png", io.BytesIO(base64.b64decode(item["b64_json"])), "image/png")},
-                    timeout=60)
-                return "ok"
-        except Exception as e:
-            record_result(api, False, 0, (time.time()-t0)*1000,
-                          user_id=user_id, kind="image", detail=scrub(e))
-            continue
-    return "failed"
 
 def speak_text(chat_id, user_id, text):
     """TTS via voice-capable API. Returns True if voice sent."""
@@ -2592,32 +2550,6 @@ def handle(msg):
             rows.append([{"text": "👑 Admin Panel", "callback_data": "adm:panel", "style": "success"}])
         return send_rich(chat_id, tr(user_id, "welcome", name=name, limit=free_limit()),
                     reply_markup={"inline_keyboard": rows})
-    if cmd0 == "/imagine":
-        prompt = text[len("/imagine"):].strip()
-        size = "square"
-        m = re.search(r"\s--(wide|tall|square)\s*$", prompt)
-        if m:
-            size = m.group(1); prompt = prompt[:m.start()].strip()
-        if not prompt:
-            return send(chat_id, "🖼 Usage: /imagine a cat in space\nAdd --wide or --tall for size.")
-        if user_id != ADMIN_ID:
-            u = users.find_one({"user_id": user_id}) or {}
-            if u.get("banned"):
-                return send(chat_id, tr(user_id, "banned"))
-            if cfg("maintenance", False):
-                return send(chat_id, tr(user_id, "maintenance"))
-            if u.get("prompt_count", 0) >= free_limit() and not unlimited(user_id):
-                return send_join(chat_id, user_id)
-            count_prompt(user_id)
-        users.update_one({"user_id": user_id},
-            {"$set": {"last_imagine": {"prompt": prompt, "size": size}}}, upsert=True)
-        tg("sendChatAction", chat_id=chat_id, action="upload_photo")
-        res = generate_image(chat_id, user_id, prompt, size)
-        if res == "no_api":
-            return send(chat_id, "⚠️ No image API configured. Admin: add an image API and set ⭐ Image Gen default.")
-        if res == "failed":
-            return send(chat_id, "⚠️ Image generation failed. Please try again in a moment.")
-        return
     if cmd0 == "/speak":
         prompt = text[len("/speak"):].strip()
         if not prompt:
@@ -2827,27 +2759,6 @@ def handle_callback(cb):
         tg("answerCallbackQuery", callback_query_id=cb["id"],
            text="🎙 Voice reply " + ("OFF" if u.get("voice_reply") else "ON"))
         return send_settings(cid, uid, message_id=cb["message"]["message_id"])
-    if data == "imgregen":
-        uid = cb.get("from", {}).get("id")
-        cid = cb["message"]["chat"]["id"]
-        tg("answerCallbackQuery", callback_query_id=cb["id"], text="🖼 Regenerating...")
-        u = users.find_one({"user_id": uid}) or {}
-        last = u.get("last_imagine") or {}
-        if uid != ADMIN_ID and (u.get("banned") or cfg("maintenance", False)):
-            return send(cid, tr(uid, "banned" if u.get("banned") else "maintenance"))
-        if not last.get("prompt"):
-            return send(cid, "🖼 Nothing to regenerate. Use /imagine first.")
-        if uid != ADMIN_ID:
-            if u.get("prompt_count", 0) >= free_limit() and not unlimited(uid):
-                return send_join(cid, uid)
-            count_prompt(uid)
-        tg("sendChatAction", chat_id=cid, action="upload_photo")
-        res = generate_image(cid, uid, last["prompt"], last.get("size", "square"))
-        if res == "no_api":
-            send(cid, "⚠️ No image API configured. Admin: add an image API and set ⭐ Image Gen default.")
-        elif res == "failed":
-            send(cid, "⚠️ Image generation failed. Please try again in a moment.")
-        return
     if data == "joined":
         tg("answerCallbackQuery", callback_query_id=cb["id"])
         uid = cb.get("from", {}).get("id")
@@ -3356,7 +3267,7 @@ def health_server():
     from http.server import BaseHTTPRequestHandler, HTTPServer
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
-            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-waiting")
+            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-noimagine")
         def log_message(self, *a): pass
     HTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), H).serve_forever()
 
@@ -3401,7 +3312,6 @@ def main():
         {"command": "me", "description": "My profile & limit"},
         {"command": "export", "description": "Download chat history"},
         {"command": "help", "description": "Help & features"},
-        {"command": "imagine", "description": "Generate an image"},
         {"command": "speak", "description": "Text to voice"},
     ])
     tg("setChatMenuButton", menu_button={"type": "commands"})
