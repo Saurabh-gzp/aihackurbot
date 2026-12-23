@@ -598,7 +598,8 @@ def finish_model_choice(chat_id, user_id, model, message_id=None):
                         [{"text": "❌ Cancel", "callback_data": "adm:cancel"}],
                     ]})
     if st.get("mode") == "change":
-        apis.update_one({"name": st["name"]}, {"$set": {"model": model, "caps": detect_caps(model)}})
+        apis.update_one({"name": st["name"]}, {"$set": {"model": model, "caps": detect_caps(model),
+            "context_length": model_context(st["base_url"], st["api_key"], model)}})
         clear_state(user_id)
         return send_api_detail(chat_id, st["name"], message_id=message_id)
     last = apis.find_one(sort=[("priority", -1)])
@@ -645,7 +646,7 @@ def handle_admin_text(msg):
     if step == "channel":
         ch = text if text.startswith("@") else "@" + text
         set_cfg("channel", ch); clear_state(user_id)
-        send(chat_id, f"✅ Channel set: {ch}\nBot ko us channel me admin karna mat bhoolna.")
+        send(chat_id, f"✅ Channel set: {ch}\nMake sure the bot is an admin in that channel.")
         send_admin_panel(chat_id); return True
     if step == "sysprompt":
         if len(text) < 5:
@@ -653,7 +654,7 @@ def handle_admin_text(msg):
             return True
         set_system_prompt(text)
         clear_state(user_id)
-        send(chat_id, f"✅ System prompt updated ({len(text)} chars). Ab se bot isi prompt par chalega.")
+        send(chat_id, f"✅ System prompt updated ({len(text)} chars). The bot will use this prompt from now on.")
         send_sysprompt(chat_id)
         return True
     if step == "name":
@@ -693,7 +694,7 @@ def handle_admin_text(msg):
             send(chat_id,
                  f"⚠️ Could not fetch models: {err}\n\n"
                  "➕ Add API Provider (4/4)\nType the exact model name, "
-                 "main test karke save karunga.")
+                 "I will test it before saving.")
         return True
     if step == "manual_model":
         finish_model_choice(chat_id, user_id, text)
@@ -713,7 +714,9 @@ def admin_cmd(chat_id, text):
         prio = (last["priority"] + 1) if last else 1
         apis.update_one({"name": name}, {"$set": {
             "name": name, "base_url": normalize_base(base_url), "api_key": api_key,
-            "model": model, "priority": prio, "enabled": True}}, upsert=True)
+            "model": model, "caps": detect_caps(model),
+            "context_length": model_context(normalize_base(base_url), api_key, model),
+            "priority": prio, "enabled": True}}, upsert=True)
         send(chat_id, f"✅ API '{name}' saved (priority {prio}, model {model})")
     elif cmd == "/listapi":
         send_api_list(chat_id)
@@ -777,6 +780,18 @@ def is_member(user_id):
     except Exception:
         return False
 
+def has_own_api(user_id):
+    return bool(user_id) and bool(user_apis.find_one({"user_id": user_id, "enabled": True}))
+
+def unlimited(user_id):
+    """Owner, channel members and BYOK users are never free-limit gated."""
+    return user_id == ADMIN_ID or is_member(user_id) or has_own_api(user_id)
+
+def count_prompt(user_id):
+    """Only free-tier usage counts toward the limit; members/BYOK never
+    accumulate a count that would block them later."""
+    if not unlimited(user_id):
+        users.update_one({"user_id": user_id}, {"$inc": {"prompt_count": 1}}, upsert=True)
 
 STRINGS = {
  "en": {
@@ -871,9 +886,11 @@ def handle(msg):
             u = users.find_one({"user_id": user_id}) or {}
             if u.get("banned"):
                 return send(chat_id, tr(user_id, "banned"))
-            if u.get("prompt_count", 0) >= free_limit() and not is_member(user_id):
+            if cfg("maintenance", False):
+                return send(chat_id, tr(user_id, "maintenance"))
+            if u.get("prompt_count", 0) >= free_limit() and not unlimited(user_id):
                 return send_join(chat_id, user_id)
-            users.update_one({"user_id": user_id}, {"$inc": {"prompt_count": 1}})
+            count_prompt(user_id)
         tg("sendChatAction", chat_id=chat_id, action="typing")
         try:
             f = tg("getFile", file_id=msg["photo"][-1]["file_id"])["result"]
@@ -908,9 +925,13 @@ def handle(msg):
             return send(chat_id, tr(user_id, "file_big"))
         if user_id != ADMIN_ID:
             u = users.find_one({"user_id": user_id}) or {}
-            if u.get("prompt_count", 0) >= free_limit() and not is_member(user_id) and not user_apis.find_one({"user_id": user_id, "enabled": True}):
+            if u.get("banned"):
+                return send(chat_id, tr(user_id, "banned"))
+            if cfg("maintenance", False):
+                return send(chat_id, tr(user_id, "maintenance"))
+            if u.get("prompt_count", 0) >= free_limit() and not unlimited(user_id):
                 return send_join(chat_id, user_id)
-            users.update_one({"user_id": user_id}, {"$inc": {"prompt_count": 1}})
+            count_prompt(user_id)
         tg("sendChatAction", chat_id=chat_id, action="typing")
         try:
             f = tg("getFile", file_id=doc["file_id"])["result"]
@@ -924,9 +945,13 @@ def handle(msg):
         media = msg.get("voice") or msg.get("audio")
         if user_id != ADMIN_ID:
             u = users.find_one({"user_id": user_id}) or {}
-            if u.get("prompt_count", 0) >= free_limit() and not is_member(user_id):
+            if u.get("banned"):
+                return send(chat_id, tr(user_id, "banned"))
+            if cfg("maintenance", False):
+                return send(chat_id, tr(user_id, "maintenance"))
+            if u.get("prompt_count", 0) >= free_limit() and not unlimited(user_id):
                 return send_join(chat_id, user_id)
-            users.update_one({"user_id": user_id}, {"$inc": {"prompt_count": 1}})
+            count_prompt(user_id)
         tg("sendChatAction", chat_id=chat_id, action="typing")
         try:
             f = tg("getFile", file_id=media["file_id"])["result"]
@@ -978,9 +1003,13 @@ def handle(msg):
             return send(chat_id, "🖼 Usage: /imagine a cat in space")
         if user_id != ADMIN_ID:
             u = users.find_one({"user_id": user_id}) or {}
-            if u.get("prompt_count", 0) >= free_limit() and not is_member(user_id):
+            if u.get("banned"):
+                return send(chat_id, tr(user_id, "banned"))
+            if cfg("maintenance", False):
+                return send(chat_id, tr(user_id, "maintenance"))
+            if u.get("prompt_count", 0) >= free_limit() and not unlimited(user_id):
                 return send_join(chat_id, user_id)
-            users.update_one({"user_id": user_id}, {"$inc": {"prompt_count": 1}})
+            count_prompt(user_id)
         tg("sendChatAction", chat_id=chat_id, action="upload_photo")
         for api in ordered_apis("image", user_id):
             if "image" not in api_caps(api):
@@ -1005,6 +1034,15 @@ def handle(msg):
         prompt = text[len("/speak"):].strip()
         if not prompt:
             return send(chat_id, "🔊 Usage: /speak hello, how are you")
+        if user_id != ADMIN_ID:
+            u = users.find_one({"user_id": user_id}) or {}
+            if u.get("banned"):
+                return send(chat_id, tr(user_id, "banned"))
+            if cfg("maintenance", False):
+                return send(chat_id, tr(user_id, "maintenance"))
+            if u.get("prompt_count", 0) >= free_limit() and not unlimited(user_id):
+                return send_join(chat_id, user_id)
+            count_prompt(user_id)
         tg("sendChatAction", chat_id=chat_id, action="record_voice")
         for api in ordered_apis("voice", user_id):
             if "voice" not in api_caps(api):
@@ -1060,9 +1098,9 @@ def handle(msg):
             return send(chat_id, tr(user_id, "flood"))
         users.update_one({"user_id": user_id}, {"$set": {"last_ts": now}})
         count = u.get("prompt_count", 0)
-        if count >= free_limit() and not is_member(user_id) and not user_apis.find_one({"user_id": user_id, "enabled": True}):
+        if count >= free_limit() and not unlimited(user_id):
             return send_join(chat_id, user_id)
-        users.update_one({"user_id": user_id}, {"$inc": {"prompt_count": 1}})
+        count_prompt(user_id)
     tg("setMessageReaction", chat_id=chat_id, message_id=msg["message_id"],
        reaction=[{"type": "emoji", "emoji": "👀"}])
     tg("sendChatAction", chat_id=chat_id, action="typing")
@@ -1086,6 +1124,9 @@ def send_myai_picker(chat_id, user_id, page=0, message_id=None):
 
 def finish_myai(chat_id, user_id, model, message_id=None):
     st = get_state(user_id)
+    if not st.get("base_url") or not st.get("api_key") or not st.get("name"):
+        return edit_or_send(chat_id, "❌ Session expired. Start again from Settings → My AI.",
+                            message_id=message_id)
     edit_or_send(chat_id, f"🧪 Testing '{model}'…", message_id=message_id)
     ok, detail = test_api(st["base_url"], st["api_key"], model)
     if not ok:
@@ -1144,9 +1185,9 @@ def handle_callback(cb):
         tg("answerCallbackQuery", callback_query_id=cb["id"], text="🔄 Regenerating...")
         u = users.find_one({"user_id": uid}) or {}
         last = u.get("last_prompt")
-        if last and (uid == ADMIN_ID or is_member(uid) or u.get("prompt_count", 0) < free_limit()):
-            if uid != ADMIN_ID and not is_member(uid):
-                users.update_one({"user_id": uid}, {"$inc": {"prompt_count": 1}})
+        if last and (unlimited(uid) or u.get("prompt_count", 0) < free_limit()):
+            if uid != ADMIN_ID:
+                count_prompt(uid)
             if not ai_stream(cid, uid, last):
                 send(cid, ai_reply(uid, last))
         return
@@ -1211,10 +1252,15 @@ def handle_callback(cb):
         if action == "models":
             a = user_apis.find_one({"user_id": user_id, "name": arg})
             models, err = fetch_models(a["base_url"], a["api_key"]) if a else ([], "not found")
+            if not a:
+                return edit_or_send(chat_id, "❌ API not found.", message_id=mid)
             if not models:
+                set_state(user_id, step="myai_model", name=arg,
+                          base_url=a["base_url"], api_key=a["api_key"])
                 return edit_or_send(chat_id, f"❌ Could not fetch models: {err}\nType the model name:",
-                    message_id=mid) or set_state(user_id, step="myai_model", name=arg)
-            set_state(user_id, step="myai_pick", name=arg, models=models, page=0)
+                    message_id=mid)
+            set_state(user_id, step="myai_pick", name=arg, models=models, page=0,
+                      base_url=a["base_url"], api_key=a["api_key"])
             return send_myai_picker(chat_id, user_id, 0, message_id=mid)
         if action == "page":
             return send_myai_picker(chat_id, user_id, int(arg), message_id=mid)
@@ -1277,7 +1323,7 @@ def handle_callback(cb):
         elif action == "maint":
             cur = bool(cfg("maintenance", False))
             set_cfg("maintenance", not cur)
-            edit_or_send(chat_id, f"🔧 Maintenance mode: {'ON — users ko reply band' if not cur else 'OFF — bot normal'}",
+            edit_or_send(chat_id, f"🔧 Maintenance mode: {'ON — replies to users are paused' if not cur else 'OFF — bot is normal'}",
                 reply_markup={"inline_keyboard":[[{"text":"⬅️ Owner Panel","callback_data":"adm:panel"}]]},
                 message_id=mid)
         elif action == "freelimit":
@@ -1307,8 +1353,8 @@ def handle_callback(cb):
             set_state(user_id, step="sysprompt")
             edit_or_send(chat_id,
                 "✏️ Send the new system prompt:\n\n"
-                "• Direct text message me likh kar, ya\n"
-                "• .txt file attach karke\n\n"
+                "• As a direct text message, or\n"
+                "• By attaching a .txt file\n\n"
                 "/cancel to stop.",
                 reply_markup={"inline_keyboard":[[{"text":"❌ Cancel","callback_data":"adm:sysprompt"}]]},
                 message_id=mid)
@@ -1360,7 +1406,7 @@ def handle_callback(cb):
                 edit_or_send(chat_id, "❌ Session expired. Start again from /admin", message_id=mid)
         elif action == "manualmodel":
             set_state(user_id, step="manual_model")
-            edit_or_send(chat_id, "✍️ Type the exact model name, main test karke save karunga:", message_id=mid)
+            edit_or_send(chat_id, "✍️ Type the exact model name, I will test it before saving:", message_id=mid)
         elif action == "toggle":
             a = apis.find_one({"name": arg})
             if a:
@@ -1396,14 +1442,14 @@ def handle_guest(msg):
         u = users.find_one({"user_id": user_id}) or {}
         if u.get("banned") or cfg("maintenance", False):
             return
-        if u.get("prompt_count", 0) >= free_limit() and not is_member(user_id):
+        if u.get("prompt_count", 0) >= free_limit() and not unlimited(user_id):
             text = None
             reply = f"🔒 Free limit over. Join {channel_name()} and chat unlimited with @aihackurbot"
             tg("answerGuestQuery", guest_query_id=gid, result={
                 "type": "article", "id": "1", "title": "🔒 Join channel",
                 "input_message_content": {"message_text": reply}})
             return
-        users.update_one({"user_id": user_id}, {"$inc": {"prompt_count": 1}}, upsert=True)
+        count_prompt(user_id)
     reply = ai_reply(user_id, text)
     tg("answerGuestQuery", guest_query_id=gid, result={
         "type": "article", "id": "1", "title": "🤖 Uncensored AI",
@@ -1421,13 +1467,13 @@ def handle_inline(q):
         u = users.find_one({"user_id": user_id}) or {}
         if u.get("banned") or cfg("maintenance", False):
             return
-        if u.get("prompt_count", 0) >= free_limit() and not is_member(user_id):
+        if u.get("prompt_count", 0) >= free_limit() and not unlimited(user_id):
             tg("answerInlineQuery", inline_query_id=q["id"], cache_time=0, results=[{
                 "type": "article", "id": "join", "title": "🔒 Join channel for unlimited chat",
                 "description": channel_name(),
                 "input_message_content": {"message_text": f"Join {channel_name()} and chat with @aihackurbot"}}])
             return
-        users.update_one({"user_id": user_id}, {"$inc": {"prompt_count": 1}}, upsert=True)
+        count_prompt(user_id)
     reply = ai_reply(user_id, text)
     tg("answerInlineQuery", inline_query_id=q["id"], cache_time=0, results=[{
         "type": "article", "id": "1", "title": "🤖 AI Reply",
