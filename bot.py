@@ -16,12 +16,23 @@ allowed_chats = db["allowed_chats"]
 user_apis = db["user_apis"]  # per-user BYOK APIs {user_id,name,base_url,api_key,model,caps,enabled}  # groups/channels owner added bot to
 DEFAULT_SYSTEM = "You are a helpful AI assistant. Be direct and useful."
 
+_cfg_cache = {}  # key -> (value, ts); config read on every message, cache 30s
+_MISSING = object()
+def _cached(key, loader):
+    hit = _cfg_cache.get(key)
+    if hit and time.time() - hit[1] < 30:
+        return hit[0]
+    v = loader()
+    _cfg_cache[key] = (v, time.time())
+    return v
+
 def get_system_prompt():
-    c = config.find_one({"_id": "system_prompt"}) or {}
-    return c.get("text") or DEFAULT_SYSTEM
+    return _cached("sysprompt", lambda:
+        (config.find_one({"_id": "system_prompt"}) or {}).get("text") or DEFAULT_SYSTEM)
 
 def set_system_prompt(text):
     config.update_one({"_id": "system_prompt"}, {"$set": {"text": text}}, upsert=True)
+    _cfg_cache["sysprompt"] = (text or DEFAULT_SYSTEM, time.time())
 
 LANGUAGES = {
     "en": ("🇬🇧 English",
@@ -231,16 +242,32 @@ def extract_delta(payload):
 
 STOPPED = set()
 
-def ai_stream(chat_id, user_id, text):
-    """Stream reply via sendMessageDraft (Bot API 9.5), fallback to normal send."""
-    hist = list(history.find({"user_id": user_id}).sort("ts", 1))
+def ai_stream(chat_id, user_id, text, hist_key=None):
+    """Stream reply via sendMessageDraft (Bot API 9.5), fallback to normal send.
+    hist_key scopes history (group chats never see private history)."""
+    hist_key = user_id if hist_key is None else hist_key
+    hist = list(history.find({"user_id": hist_key},
+                {"_id": 0, "role": 1, "content": 1}).sort("ts", 1))
     msgs = [{"role": "system", "content": system_prompt(user_lang(user_id))}]
     msgs += [{"role": h["role"], "content": h["content"]} for h in hist]
     msgs.append({"role": "user", "content": text})
     draft_id = int(time.time() * 1000) % 2000000000
     STOPPED.discard(draft_id)
     tg("sendMessageDraft", chat_id=chat_id, draft_id=draft_id, text="", can_stop=True)
+    def finish(reply):
+        history.insert_many([
+            {"user_id": hist_key, "role": "user", "content": text, "ts": time.time()},
+            {"user_id": hist_key, "role": "assistant", "content": reply, "ts": time.time()}])
+        users.update_one({"user_id": user_id},
+            {"$set": {"last_prompt": text[:1000]}}, upsert=True)
+        markup = {"inline_keyboard": [[
+            {"text": "🔄 Regenerate", "callback_data": "regen", "style": "primary"},
+            {"text": "📋 Copy", "copy_text": {"text": reply[:256]}, "style": "success"}]]}
+        deliver_reply(chat_id, text, reply, reply_markup=markup)
+        STOPPED.discard(draft_id)
+        return True
     for api in ordered_apis("text", user_id):
+        full = ""
         try:
             with requests.post(api["base_url"].rstrip("/") + "/chat/completions",
                 headers={"Authorization": f"Bearer {api['api_key']}"},
@@ -277,24 +304,31 @@ def ai_stream(chat_id, user_id, text):
                         tg("sendMessageDraft", chat_id=chat_id, draft_id=draft_id,
                            text="\n\n".join(parts) or "🤔 Thinking…", parse_mode="HTML", can_stop=True)
                         last_push = time.time()
-                if full.strip():
-                    reply = clean_reply(full)
-                    history.insert_many([
-                        {"user_id": user_id, "role": "user", "content": text, "ts": time.time()},
-                        {"user_id": user_id, "role": "assistant", "content": reply, "ts": time.time()}])
-                    users.update_one({"user_id": user_id},
-                        {"$set": {"last_prompt": text[:1000]}}, upsert=True)
-                    markup = {"inline_keyboard": [[
-                        {"text": "🔄 Regenerate", "callback_data": "regen", "style": "primary"},
-                        {"text": "📋 Copy", "copy_text": {"text": reply[:256]}, "style": "success"}]]}
-                    deliver_reply(chat_id, text, reply, reply_markup=markup)
+                reply = clean_reply(full)
+                if reply:
+                    return finish(reply + ("\n\n⏹ Stopped" if draft_id in STOPPED else ""))
+                if draft_id in STOPPED:  # stopped during thinking: do not retry
+                    STOPPED.discard(draft_id)
+                    send(chat_id, "⏹ Stopped")
                     return True
+                # thinking-only / empty reply: fall through to next API
         except Exception as e:
             print("stream fail", api.get("name"), str(e)[:150])
+            partial = clean_reply(full)
+            if partial:  # keep what already streamed instead of re-calling every API
+                try:
+                    return finish(partial + "\n\n⚠️ Connection interrupted — partial reply.")
+                except Exception:
+                    pass
+    STOPPED.discard(draft_id)
     return False
 
-def ai_reply(user_id, text):
-    hist = list(history.find({"user_id": user_id}).sort("ts", 1))
+def ai_reply(user_id, text, hist_key=None, store=True):
+    """store=False (inline/guest): no private history loaded or saved, so a
+    public inline answer can never leak the user's private chat context."""
+    hist_key = user_id if hist_key is None else hist_key
+    hist = list(history.find({"user_id": hist_key},
+                {"_id": 0, "role": 1, "content": 1}).sort("ts", 1)) if store else []
     msgs = [{"role": "system", "content": system_prompt(user_lang(user_id))}]
     msgs += [{"role": h["role"], "content": h["content"]} for h in hist]
     msgs.append({"role": "user", "content": text})
@@ -308,11 +342,14 @@ def ai_reply(user_id, text):
             data = r.json()
             reply = clean_reply(extract_delta(data)[0])
             if reply:
-                history.insert_many([
-                    {"user_id": user_id, "role": "user", "content": text, "ts": time.time()},
-                    {"user_id": user_id, "role": "assistant", "content": reply, "ts": time.time()}])
+                if store:
+                    history.insert_many([
+                        {"user_id": hist_key, "role": "user", "content": text, "ts": time.time()},
+                        {"user_id": hist_key, "role": "assistant", "content": reply, "ts": time.time()}])
                 return reply
-            last_err = f"{api['name']}: empty reply"
+            err = data.get("error") if isinstance(data, dict) else None
+            detail = err.get("message") if isinstance(err, dict) else err
+            last_err = f"{api['name']}: HTTP {r.status_code} {detail or 'empty reply'}"[:220]
         except Exception as e:
             last_err = f"{api['name']}: {str(e)[:200]}"
             print("API fail", last_err)
@@ -474,7 +511,9 @@ def test_api(base_url, api_key, model):
         reply = clean_reply(content)
         if reply or reason:
             return True, (reply or reason)[:120]
-        return False, "empty reply"
+        err = data.get("error") if isinstance(data, dict) else None
+        detail = err.get("message") if isinstance(err, dict) else err
+        return False, f"HTTP {r.status_code}: {detail or 'empty reply'}"[:220]
     except Exception as e:
         try:
             err = data.get("error", {})
@@ -729,10 +768,15 @@ def admin_cmd(chat_id, text):
     elif cmd == "/stats":
         send(chat_id, f"Users: {users.count_documents({})}\nMessages: {history.count_documents({})}\nAPIs: {apis.count_documents({})}")
     elif cmd == "/broadcast":
-        n = 0
-        for u in users.find():
-            send(u["user_id"], arg); n += 1
-        send(chat_id, f"📢 Sent to {n} users")
+        n = failed = 0
+        for u in users.find({}, {"user_id": 1}):
+            r = send(u["user_id"], arg)
+            if r and r.get("ok"):
+                n += 1
+            else:
+                failed += 1
+            time.sleep(0.05)  # stay under Telegram broadcast rate limit
+        send(chat_id, f"📢 Sent to {n} users" + (f" ({failed} failed/blocked)" if failed else ""))
     elif cmd == "/cancel":
         clear_state(ADMIN_ID)
         send(chat_id, "❌ Cancelled.")
@@ -758,10 +802,14 @@ def admin_cmd(chat_id, text):
         send(chat_id, f"🧹 All chats cleared. {n} messages deleted.")
 
 def cfg(key, default=None):
-    c = config.find_one({"_id": key}) or {}
-    return c.get("value", default)
+    def load():
+        c = config.find_one({"_id": key})
+        return c.get("value", _MISSING) if c else _MISSING
+    v = _cached("cfg:" + key, load)
+    return default if v is _MISSING else v
 def set_cfg(key, value):
     config.update_one({"_id": key}, {"$set": {"value": value}}, upsert=True)
+    _cfg_cache["cfg:" + key] = (value, time.time())
 CHANNEL = "@rkgamersbgmi"
 FREE_PROMPTS = 5
 def free_limit(): return int(cfg("free_limit", FREE_PROMPTS))
@@ -859,6 +907,10 @@ def handle(msg):
     user = msg.get("from", {})
     user_id = user.get("id")
     text = (msg.get("text") or "").strip()
+    # group history is scoped per group+user; private history stays private
+    hist_key = (f"g{chat_id}:{user_id}"
+                if msg["chat"].get("type") in ("group", "supergroup", "channel")
+                else user_id)
     if msg.get("document") and user_id == ADMIN_ID:
         st = get_state(user_id)
         if st.get("step") == "sysprompt":
@@ -937,7 +989,7 @@ def handle(msg):
             f = tg("getFile", file_id=doc["file_id"])["result"]
             content = requests.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{f['file_path']}", timeout=30).text
             q = (msg.get("caption") or "Summarize this file and give the main points.").strip()
-            send(chat_id, ai_reply(user_id, f"{q}\n\n--- FILE ---\n{content}"))
+            send(chat_id, ai_reply(user_id, f"{q}\n\n--- FILE ---\n{content}", hist_key=hist_key))
         except Exception as e:
             send(chat_id, f"⚠️ File error: {str(e)[:150]}")
         return
@@ -973,8 +1025,8 @@ def handle(msg):
                     continue
             if transcript:
                 send(chat_id, f"🎤 _{transcript}_")
-                if not ai_stream(chat_id, user_id, transcript):
-                    deliver_reply(chat_id, transcript, ai_reply(user_id, transcript))
+                if not ai_stream(chat_id, user_id, transcript, hist_key=hist_key):
+                    deliver_reply(chat_id, transcript, ai_reply(user_id, transcript, hist_key=hist_key))
             else:
                 send(chat_id, "⚠️ Could not understand the voice — the admin needs to add an audio/Whisper model and set it as the ⭐ Audio default.")
         except Exception as e:
@@ -1065,10 +1117,12 @@ def handle(msg):
         return send_settings(chat_id, user_id)
     if text.startswith("/me"):
         u = users.find_one({"user_id": user_id}) or {}
-        member = "✅ Channel member" if user_id == ADMIN_ID or is_member(user_id) else "👤 Standard user"
+        member = tr(user_id, "member") if unlimited(user_id) else tr(
+            user_id, "free_used", used=u.get("prompt_count", 0), limit=free_limit())
         return send(chat_id, f"👤 {u.get('name','')}\nID: {user_id}\n🌐 Language: {LANGUAGES.get(user_lang(user_id),('English',))[0]}\n{member}\n💬 Saved messages: {history.count_documents({'user_id': user_id})}")
     if text.startswith("/export"):
-        hist = list(history.find({"user_id": user_id}).sort("ts", 1))
+        hist = list(history.find({"user_id": user_id},
+                    {"_id": 0, "role": 1, "content": 1}).sort("ts", 1))
         if not hist:
             return send(chat_id, tr(user_id, "empty_hist"))
         data = "\n\n".join(f"{'You' if h['role']=='user' else 'AI'}: {h['content']}" for h in hist)
@@ -1104,8 +1158,8 @@ def handle(msg):
     tg("setMessageReaction", chat_id=chat_id, message_id=msg["message_id"],
        reaction=[{"type": "emoji", "emoji": "👀"}])
     tg("sendChatAction", chat_id=chat_id, action="typing")
-    if not ai_stream(chat_id, user_id, text):
-        deliver_reply(chat_id, text, ai_reply(user_id, text))
+    if not ai_stream(chat_id, user_id, text, hist_key=hist_key):
+        deliver_reply(chat_id, text, ai_reply(user_id, text, hist_key=hist_key))
 
 def send_myai_picker(chat_id, user_id, page=0, message_id=None):
     st = get_state(user_id); models = st.get("models", [])
@@ -1185,11 +1239,17 @@ def handle_callback(cb):
         tg("answerCallbackQuery", callback_query_id=cb["id"], text="🔄 Regenerating...")
         u = users.find_one({"user_id": uid}) or {}
         last = u.get("last_prompt")
+        if uid != ADMIN_ID and (u.get("banned") or cfg("maintenance", False)):
+            return send(cid, tr(uid, "banned" if u.get("banned") else "maintenance"))
         if last and (unlimited(uid) or u.get("prompt_count", 0) < free_limit()):
             if uid != ADMIN_ID:
                 count_prompt(uid)
-            if not ai_stream(cid, uid, last):
-                send(cid, ai_reply(uid, last))
+            hk = (f"g{cid}:{uid}" if cb["message"]["chat"].get("type")
+                  in ("group", "supergroup", "channel") else uid)
+            if not ai_stream(cid, uid, last, hist_key=hk):
+                send(cid, ai_reply(uid, last, hist_key=hk))
+        elif last:
+            send_join(cid, uid)
         return
     if data == "joined":
         tg("answerCallbackQuery", callback_query_id=cb["id"])
@@ -1230,6 +1290,7 @@ def handle_callback(cb):
             return send_myai(chat_id, user_id, message_id=mid)
         parts = data.split(":", 2); action = parts[1]; arg = parts[2] if len(parts) > 2 else ""
         if action == "add":
+            clear_state(user_id)  # never reuse a stale key/base_url from an old flow
             set_state(user_id, step="myai_name")
             return edit_or_send(chat_id, "➕ Add My API (1/4)\n\nSend a name for your API, e.g. myapi", message_id=mid)
         if action == "api":
@@ -1360,6 +1421,7 @@ def handle_callback(cb):
                 message_id=mid)
         elif action == "sysreset":
             config.delete_one({"_id": "system_prompt"})
+            _cfg_cache.pop("sysprompt", None)
             send_sysprompt(chat_id, message_id=mid)
         elif action == "stats":
             edit_or_send(chat_id, f"📊 Stats\nUsers: {users.count_documents({})}\n"
@@ -1450,7 +1512,7 @@ def handle_guest(msg):
                 "input_message_content": {"message_text": reply}})
             return
         count_prompt(user_id)
-    reply = ai_reply(user_id, text)
+    reply = ai_reply(user_id, text, store=False)
     tg("answerGuestQuery", guest_query_id=gid, result={
         "type": "article", "id": "1", "title": "🤖 Uncensored AI",
         "description": reply[:100],
@@ -1474,7 +1536,7 @@ def handle_inline(q):
                 "input_message_content": {"message_text": f"Join {channel_name()} and chat with @aihackurbot"}}])
             return
         count_prompt(user_id)
-    reply = ai_reply(user_id, text)
+    reply = ai_reply(user_id, text, store=False)
     tg("answerInlineQuery", inline_query_id=q["id"], cache_time=0, results=[{
         "type": "article", "id": "1", "title": "🤖 AI Reply",
         "description": reply[:100],
