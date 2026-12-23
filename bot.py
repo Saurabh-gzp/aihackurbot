@@ -648,6 +648,12 @@ def message_entry(msg):
         if ("@aihackurbot" not in text0.lower() and not replied.get("is_bot")
                 and msg.get("media_group_id") not in _ALBUMS):
             return handle(msg)  # album parts after the captioned one pass
+    if user_id == ADMIN_ID and (msg.get("chat") or {}).get("type") == "private":
+        try:
+            if get_state(ADMIN_ID).get("step") in _BC_CAPTURE_STEPS:
+                return handle(msg)  # broadcast compose: any media, no AI path
+        except Exception:
+            pass
     if text.split()[:1] and text.split()[0].lower().split("@")[0] == "/stop":
         return handle(msg)  # /stop always allowed, even in cooldown
     allowed, wait, level = spam_check(user_id, "msg")
@@ -1403,6 +1409,7 @@ def admin_panel_markup():
          {"text": "🔧 Maintenance", "callback_data": "adm:maint", "style": "danger"}],
         [{"text": "🎁 Free Limit", "callback_data": "adm:freelimit", "style": "success"},
          {"text": "📢 Channel", "callback_data": "adm:channel", "style": "primary"}],
+        [{"text": "📢 Broadcast", "callback_data": "adm:bc", "style": "success"}],
         [{"text": "🛡️ Anti-spam " + ("ON" if antispam_on() else "OFF"),
           "callback_data": "adm:antispam",
           "style": "success" if antispam_on() else "danger"}],
@@ -1877,16 +1884,15 @@ def admin_cmd(chat_id, text):
         send(chat_id, stats_text())
     elif cmd == "/broadcast":
         if not arg.strip():
-            return send(chat_id, "Format: /broadcast your message")
-        n = failed = 0
-        for u in users.find({}, {"user_id": 1}):
-            r = send(u["user_id"], arg)
-            if r and r.get("ok"):
-                n += 1
-            else:
-                failed += 1
-            time.sleep(0.05)  # stay under Telegram broadcast rate limit
-        send(chat_id, f"📢 Sent to {n} users" + (f" ({failed} failed/blocked)" if failed else ""))
+            return send_bc_panel(chat_id)
+        bc_save_draft({"src_chat": None, "src_msg": None, "kind": "text",
+                       "file_id": None, "text": arg, "entities": None,
+                       "caption": None, "caption_entities": None,
+                       "target": "all", "target_id": None, "forward": False,
+                       "silent": False, "pin": False, "protect": False,
+                       "preview": True, "buttons": [], "override_text": None})
+        send(chat_id, "👆 Draft ready — choose target/options, then Send.")
+        return bc_controls(chat_id)
     elif cmd == "/cancel":
         clear_state(ADMIN_ID)
         send(chat_id, "❌ Cancelled.")
@@ -2350,6 +2356,19 @@ def handle(msg):
     user = msg.get("from", {})
     user_id = user.get("id")
     text = (msg.get("text") or "").strip()
+    if user_id and msg["chat"].get("type") == "private":
+        try:  # activity tracking for broadcast Active target; returning
+            # users are un-blocked (they clearly unblocked the bot)
+            users.update_one({"user_id": user_id},
+                {"$set": {"user_id": user_id,
+                          "name": user.get("first_name", ""),
+                          "username": user.get("username", ""),
+                          "last_seen": time.time(), "bc_blocked": False}},
+                upsert=True)
+        except Exception:
+            pass
+        if user_id == ADMIN_ID and handle_bc_message(msg):
+            return
     # group history is scoped per group+user; private history stays private
     hist_key = (f"g{chat_id}:{user_id}"
                 if msg["chat"].get("type") in ("group", "supergroup", "channel")
@@ -2949,6 +2968,8 @@ def handle_callback(cb):
         arg = parts[2] if len(parts) > 2 else ""
         if action == "panel":
             send_admin_panel(chat_id, message_id=mid)
+        elif action.startswith("bc"):
+            handle_bc_callback(action, arg, chat_id, mid)
         elif action == "add":
             start_add_flow(chat_id, user_id, message_id=mid)
         elif action == "list":
@@ -3218,6 +3239,767 @@ def handle_callback(cb):
                 save_visible_models(entries)
             send_api_list(chat_id, message_id=mid)
 
+# ---------- 📢 Broadcast system ----------
+# Owner panel -> Broadcast. Compose any message (text/photo/video/document/
+# voice/animation/sticker/audio/video_note, or forward anything) -> preview +
+# target/options -> confirm -> rate-limited send engine with progress, cancel,
+# blocked-user tracking, scheduling and history. Channel/group posting uses
+# the same flow (owner's tap in panel = his approval for that post).
+broadcasts = db["broadcasts"]
+IST = timezone(timedelta(hours=5, minutes=30))
+_bc_run_lock = threading.Lock()
+_bc_cancel = {}          # run_id -> threading.Event
+_BC_CAPTURE_STEPS = ("bc_compose", "bc_buttons", "bc_schedule",
+                     "bc_userid", "bc_edit")
+_BC_TARGETS = {
+    "all": "👥 All users", "active": "🟢 Active (7 days)",
+    "members": "📢 Channel members", "nonmembers": "👤 Non-members",
+    "specific": "🎯 Specific user", "channel": "📣 Post to channel",
+    "groups": "👨‍👩‍👧 Groups",
+}
+
+def _bc_tg(method, **kw):
+    """Telegram call for broadcast paths: never owner-alerts (a 403 from a
+    blocked user is normal broadcast data, not an error to page about)."""
+    try:
+        return SESSION.post(f"{TG}/{method}", json=kw, timeout=30).json()
+    except Exception as e:
+        return {"ok": False, "error_code": 0, "description": scrub(e)}
+
+def _bc_ist(ts):
+    return datetime.fromtimestamp(ts, IST).strftime("%d %b %I:%M %p IST")
+
+def parse_bc_buttons(text):
+    """'Text | https://url' per line = one row; '||' separates buttons in a
+    row. Returns (rows, error). rows = [[{text,url},...],...]"""
+    rows = []
+    for line in (text or "").strip().splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        row = []
+        for part in line.split("||"):
+            if "|" not in part:
+                return None, f"Missing '|' in: {part.strip()[:60]}"
+            label, url = [x.strip() for x in part.rsplit("|", 1)]
+            if not label or len(label) > 64:
+                return None, "Button text must be 1-64 characters."
+            if not re.match(r"^(https?://|tg://)\S+$", url):
+                return None, f"Button URL must start with https:// : {url[:60]}"
+            row.append({"text": label, "url": url})
+        if len(row) > 4:
+            return None, "Max 4 buttons per row."
+        rows.append(row)
+    if len(rows) > 8:
+        return None, "Max 8 button rows."
+    return rows, None
+
+def parse_bc_schedule(text, now=None):
+    """'30m' / '2h' / '1d' / '14:30' / 'tomorrow 9:00' / '25 Dec 14:30' /
+    '2026-12-25 14:30' (IST) -> epoch seconds, or None if unparseable/past."""
+    now = time.time() if now is None else now
+    t = (text or "").strip().lower()
+    m = re.fullmatch(r"(\d+)\s*(s|sec|m|min|h|hr|d|day)s?", t)
+    if m:
+        mult = {"s": 1, "sec": 1, "m": 60, "min": 60, "h": 3600,
+                "hr": 3600, "d": 86400, "day": 86400}[m.group(2)]
+        ts = now + int(m.group(1)) * mult
+        return ts if ts > now + 20 else None
+    base = datetime.fromtimestamp(now, IST)
+    for fmt in ("%Y-%m-%d %H:%M", "%d %b %Y %H:%M", "%d %b %H:%M",
+                "%d/%m %H:%M", "%H:%M"):
+        s = t.replace("tomorrow", "").strip()
+        try:
+            dt = datetime.strptime(s, fmt).replace(tzinfo=IST)
+        except ValueError:
+            continue
+        if fmt == "%H:%M":
+            dt = base.replace(hour=dt.hour, minute=dt.minute,
+                              second=0, microsecond=0)
+            if "tomorrow" in t or dt.timestamp() <= now:
+                dt += timedelta(days=1)
+        elif dt.year == 1900:  # no year given
+            dt = dt.replace(year=base.year)
+            if dt.timestamp() <= now:
+                dt = dt.replace(year=base.year + 1)
+        ts = dt.timestamp()
+        return ts if ts > now + 20 else None
+    if t.startswith("tomorrow"):
+        dt = (base + timedelta(days=1)).replace(hour=9, minute=0,
+                                                second=0, microsecond=0)
+        return dt.timestamp()
+    return None
+
+def bc_draft(user_id=ADMIN_ID):
+    return get_state(user_id).get("bc_draft") or None
+
+def bc_save_draft(draft, step="bc_ready"):
+    set_state(ADMIN_ID, step=step, bc_draft=draft)
+
+def _bc_user_query():
+    return {"banned": {"$ne": True}, "bc_blocked": {"$ne": True},
+            "user_id": {"$ne": ADMIN_ID}}
+
+def _bc_active_ids():
+    cutoff = time.time() - 7 * 86400
+    ids = {u["user_id"] for u in users.find(
+        {**_bc_user_query(), "last_seen": {"$gte": cutoff}}, {"user_id": 1})}
+    try:  # users from before last_seen tracking: recent history counts
+        ids |= {i for i in history.distinct(
+            "user_id", {"ts": {"$gte": cutoff}}) if isinstance(i, int)}
+    except Exception:
+        pass
+    ids.discard(ADMIN_ID)
+    bad = {u["user_id"] for u in users.find(
+        {"$or": [{"banned": True}, {"bc_blocked": True}]}, {"user_id": 1})}
+    return [i for i in ids if i not in bad]
+
+def _bc_is_member(user_id):
+    r = _bc_tg("getChatMember", chat_id=channel_name(), user_id=user_id)
+    return (r.get("result") or {}).get("status") in (
+        "member", "administrator", "creator")
+
+def bc_resolve(draft):
+    """(chat_id list, label) for the draft's target. Member checks hit the
+    Telegram API per user - call from a worker thread, never inline UI."""
+    target = draft.get("target", "all")
+    if target == "channel":
+        return [channel_name()], f"Channel {channel_name()}"
+    if target == "groups":
+        ids = [c["chat_id"] for c in allowed_chats.find(
+            {"type": {"$in": ["group", "supergroup"]}})]
+        return ids, f"{len(ids)} group(s)"
+    if target == "specific":
+        return [draft["target_id"]], f"User {draft['target_id']}"
+    if target == "active":
+        ids = _bc_active_ids()
+        return ids, f"Active users ({len(ids)})"
+    ids = [u["user_id"] for u in users.find(_bc_user_query(), {"user_id": 1})]
+    if target in ("members", "nonmembers"):
+        want = target == "members"
+        ids = [i for i in ids if _bc_is_member(i) == want]
+        return ids, f"{'Channel members' if want else 'Non-members'} ({len(ids)})"
+    return ids, f"All users ({len(ids)})"
+
+def bc_counts():
+    try:
+        return {
+            "all": users.count_documents(_bc_user_query()),
+            "active": len(_bc_active_ids()),
+            "blocked": users.count_documents({"bc_blocked": True}),
+            "groups": allowed_chats.count_documents(
+                {"type": {"$in": ["group", "supergroup"]}}),
+            "scheduled": broadcasts.count_documents({"status": "scheduled"}),
+        }
+    except Exception:
+        return {"all": 0, "active": 0, "blocked": 0, "groups": 0,
+                "scheduled": 0}
+
+def _bc_markup(draft):
+    rows = draft.get("buttons") or []
+    if not rows or draft.get("forward"):
+        return None
+    return {"inline_keyboard": rows}
+
+def bc_send_one(draft, chat_id):
+    """Send draft to one chat. Returns (status, detail, message_id):
+    status ok|blocked|failed. Retries 429 (retry_after) and network once."""
+    kind = draft.get("kind", "text")
+    markup = _bc_markup(draft)
+    override = draft.get("override_text")
+    common = {}
+    if draft.get("silent"):
+        common["disable_notification"] = True
+    if draft.get("protect"):
+        common["protect_content"] = True
+    if draft.get("forward") and draft.get("src_msg"):
+        method = "forwardMessage"
+        kw = {"chat_id": chat_id, "from_chat_id": draft["src_chat"],
+              "message_id": draft["src_msg"], **common}
+    elif kind == "text" and (override is not None or markup
+                             or not draft.get("src_msg")):
+        method = "sendMessage"
+        kw = {"chat_id": chat_id, **common}
+        if override is not None:
+            kw.update(text=md_to_html(override), parse_mode="HTML")
+        else:
+            kw["text"] = draft.get("text") or ""
+            if draft.get("entities"):
+                kw["entities"] = draft["entities"]
+        if not draft.get("preview", True):
+            kw["link_preview_options"] = {"is_disabled": True}
+        if markup:
+            kw["reply_markup"] = markup
+    elif kind == "photo" and (override is not None or markup):
+        method = "sendPhoto"
+        kw = {"chat_id": chat_id, "photo": draft["file_id"], **common}
+        if override is not None:
+            kw.update(caption=md_to_html(override), parse_mode="HTML")
+        elif draft.get("caption"):
+            kw["caption"] = draft["caption"]
+            if draft.get("caption_entities"):
+                kw["caption_entities"] = draft["caption_entities"]
+        if markup:
+            kw["reply_markup"] = markup
+    else:  # copyMessage: exact formatting/entities/media, no forward tag
+        method = "copyMessage"
+        kw = {"chat_id": chat_id, "from_chat_id": draft["src_chat"],
+              "message_id": draft["src_msg"], **common}
+        if override is not None and kind not in ("sticker", "video_note"):
+            kw.update(caption=md_to_html(override), parse_mode="HTML")
+        if kind == "text" and not draft.get("preview", True):
+            kw["link_preview_options"] = {"is_disabled": True}
+        if markup:
+            kw["reply_markup"] = markup
+    for attempt in range(4):
+        r = _bc_tg(method, **kw)
+        if r.get("ok"):
+            return "ok", "", (r.get("result") or {}).get("message_id")
+        code = r.get("error_code")
+        desc = str(r.get("description", ""))
+        if code == 429 and attempt < 3:
+            wait = min(int((r.get("parameters") or {})
+                           .get("retry_after", 3)), 60)
+            time.sleep(wait + 0.5)
+            continue
+        if code == 0 and attempt < 1:  # network blip: one retry
+            time.sleep(2)
+            continue
+        low = desc.lower()
+        if code == 403 or "bot was blocked" in low or "user is deactivated" in low:
+            return "blocked", desc, None
+        if code == 400 and ("chat not found" in low or "user not found" in low
+                            or "peer_id_invalid" in low):
+            return "blocked", desc, None  # dead chat: skip in future too
+        return "failed", f"{code}: {desc}"[:160], None
+    return "failed", "429: rate limited after retries", None
+
+def _bc_snippet(draft):
+    s = (draft.get("override_text") or draft.get("text")
+         or draft.get("caption") or draft.get("kind", "message"))
+    return " ".join(str(s).split())[:80]
+
+def _bc_prune_history():
+    try:
+        old = list(broadcasts.find(
+            {"status": {"$in": ["done", "cancelled", "failed",
+                                "interrupted"]}},
+            {"_id": 1}).sort("created_at", -1).skip(20))
+        if old:
+            broadcasts.delete_many({"_id": {"$in": [d["_id"] for d in old]}})
+    except Exception:
+        pass
+
+def _bc_run(draft, doc_id, run_id):
+    """Sending engine. Caller holds _bc_run_lock; released here."""
+    started = time.time()
+    sent = blocked = failed = 0
+    cancelled = False
+    progress_id = None
+    try:
+        broadcasts.update_one({"_id": doc_id},
+            {"$set": {"status": "running", "started_at": started}})
+        ids, label = bc_resolve(draft)
+        total = len(ids)
+        r = send(ADMIN_ID,
+                 f"🚀 Broadcast started\nTarget: {label}\n"
+                 f"Message: {_bc_snippet(draft)}\nPreparing…",
+                 reply_markup={"inline_keyboard": [[
+                     {"text": "⏹ Cancel broadcast",
+                      "callback_data": f"adm:bcstop:{run_id}",
+                      "style": "danger"}]]})
+        progress_id = ((r or {}).get("result") or {}).get("message_id")
+        pin = draft.get("pin") and draft.get("target") in ("channel",
+                                                           "groups")
+        pace = 0.04  # ~25/sec, under Telegram's ~30/sec broadcast limit
+        next_at = time.time()
+        last_edit = 0
+        for i, chat_id in enumerate(ids, 1):
+            if _bc_cancel.get(run_id) and _bc_cancel[run_id].is_set():
+                cancelled = True
+                break
+            status, detail, mid = bc_send_one(draft, chat_id)
+            if status == "ok":
+                sent += 1
+                if pin and mid:
+                    _bc_tg("pinChatMessage", chat_id=chat_id, message_id=mid,
+                           disable_notification=bool(draft.get("silent")))
+            elif status == "blocked":
+                blocked += 1
+                if isinstance(chat_id, int) and chat_id > 0:
+                    users.update_one({"user_id": chat_id},
+                        {"$set": {"bc_blocked": True,
+                                  "bc_blocked_at": time.time()}})
+            else:
+                failed += 1
+                print("broadcast fail", chat_id, scrub(detail))
+            wait = next_at + pace - time.time()
+            next_at = max(next_at + pace, time.time())
+            if wait > 0:
+                time.sleep(wait)
+            if progress_id and (i % 50 == 0 or time.time() - last_edit >= 5) \
+                    and i < total:
+                last_edit = time.time()
+                _bc_tg("editMessageText", chat_id=ADMIN_ID,
+                       message_id=progress_id,
+                       text=(f"🚀 Broadcasting… {i}/{total}\n"
+                             f"✅ {sent}  🚫 {blocked}  ❌ {failed}"),
+                       reply_markup={"inline_keyboard": [[
+                           {"text": "⏹ Cancel broadcast",
+                            "callback_data": f"adm:bcstop:{run_id}",
+                            "style": "danger"}]]})
+        dur = int(time.time() - started)
+        status = "cancelled" if cancelled else "done"
+        broadcasts.update_one({"_id": doc_id}, {"$set": {
+            "status": status, "sent": sent, "blocked": blocked,
+            "failed": failed, "total": total, "label": label,
+            "finished_at": time.time(), "duration": dur}})
+        report = (f"{'⏹ Broadcast cancelled' if cancelled else '📢 Broadcast complete'}\n\n"
+                  f"Target: {label}\n"
+                  f"✅ Delivered: {sent}\n🚫 Blocked/dead: {blocked}\n"
+                  f"❌ Failed: {failed}\n👥 Total: {total}\n"
+                  f"⏱ Duration: {dur // 60}m {dur % 60}s")
+        if progress_id:
+            _bc_tg("editMessageText", chat_id=ADMIN_ID,
+                   message_id=progress_id, text=report)
+        else:
+            send(ADMIN_ID, report)
+    except Exception as e:
+        print("broadcast run crashed:", scrub(traceback.format_exc()[-600:]))
+        try:
+            broadcasts.update_one({"_id": doc_id},
+                {"$set": {"status": "failed", "error": scrub(e),
+                          "sent": sent, "blocked": blocked, "failed": failed,
+                          "finished_at": time.time()}})
+        except Exception:
+            pass
+        owner_alert("Broadcast engine", e)
+    finally:
+        _bc_cancel.pop(run_id, None)
+        _bc_prune_history()
+        _bc_run_lock.release()
+
+def bc_start(draft, doc_id=None):
+    """Start sending now in a thread. False if another broadcast is running."""
+    if not _bc_run_lock.acquire(blocking=False):
+        return False
+    try:
+        if doc_id is None:
+            doc_id = broadcasts.insert_one({
+                "draft": draft, "target": draft.get("target", "all"),
+                "snippet": _bc_snippet(draft), "status": "running",
+                "created_at": time.time()}).inserted_id
+        run_id = f"{int(time.time()) % 100000:05d}{sent_nonce()}"
+        _bc_cancel[run_id] = threading.Event()
+        threading.Thread(target=_bc_run, args=(draft, doc_id, run_id),
+                         daemon=True).start()
+        return True
+    except Exception:
+        _bc_run_lock.release()
+        raise
+
+def sent_nonce():
+    return f"{int(time.time() * 1000) % 1000:03d}"
+
+def bc_scheduler():
+    """Fire due scheduled broadcasts; mark stale 'running' docs interrupted
+    (bot restarted mid-send in a previous process)."""
+    while True:
+        try:
+            broadcasts.update_many(
+                {"status": "running",
+                 "started_at": {"$lt": time.time() - 1800}},
+                {"$set": {"status": "interrupted",
+                          "finished_at": time.time()}})
+            doc = broadcasts.find_one(
+                {"status": "scheduled", "run_at": {"$lte": time.time()}},
+                sort=[("run_at", 1)])
+            if doc and bc_start(doc["draft"], doc_id=doc["_id"]):
+                pass  # running in its thread; loop re-checks in 30s
+        except Exception as e:
+            print("bc scheduler:", scrub(e))
+        time.sleep(30)
+
+# ---- Broadcast UI ----
+def send_bc_panel(chat_id, message_id=None):
+    c = bc_counts()
+    rows = [[{"text": "✍️ New Broadcast", "callback_data": "adm:bcnew",
+              "style": "success"}]]
+    if bc_draft():
+        rows.append([{"text": "📝 Continue draft",
+                      "callback_data": "adm:bccontrols", "style": "primary"}])
+    rows.append([{"text": f"🕐 Scheduled ({c['scheduled']})",
+                  "callback_data": "adm:bcschedlist", "style": "primary"},
+                 {"text": "🗂 History", "callback_data": "adm:bchistory",
+                  "style": "primary"}])
+    rows.append([{"text": "⬅️ Owner Panel", "callback_data": "adm:panel"}])
+    edit_or_send(chat_id,
+        f"📢 Broadcast\n\n"
+        f"👥 Users: {c['all']}  •  🟢 Active 7d: {c['active']}\n"
+        f"🚫 Blocked/dead (skipped): {c['blocked']}  •  "
+        f"👨‍👩‍👧 Groups: {c['groups']}\n"
+        f"📣 Channel: {channel_name()}\n\n"
+        "Send text, photo, video, file, voice, sticker — or forward any "
+        "message — and broadcast it to users, groups, or post it to the "
+        "channel. Buttons, pin, silent, scheduling supported.",
+        reply_markup={"inline_keyboard": rows}, message_id=message_id)
+
+def _bc_summary(draft):
+    target = draft.get("target", "all")
+    tlabel = _BC_TARGETS.get(target, target)
+    if target == "specific":
+        tlabel += f" ({draft.get('target_id')})"
+    if target == "channel":
+        tlabel += f" {channel_name()}"
+    opts = []
+    opts.append("↪️ Forward tag" if draft.get("forward") else "📋 Copy (no tag)")
+    if draft.get("silent"):
+        opts.append("🔕 Silent")
+    if draft.get("pin"):
+        opts.append("📌 Pin")
+    if draft.get("protect"):
+        opts.append("🔒 Protected")
+    if not draft.get("preview", True):
+        opts.append("🚫 Link preview")
+    nbtn = sum(len(r) for r in draft.get("buttons") or [])
+    if nbtn:
+        opts.append(f"🔘 {nbtn} button(s)")
+    return (f"📝 Draft: {draft.get('kind', 'text')} — {_bc_snippet(draft)}\n"
+            f"🎯 Target: {tlabel}\n⚙️ {' • '.join(opts)}")
+
+def bc_controls(chat_id, message_id=None):
+    draft = bc_draft()
+    if not draft:
+        return send_bc_panel(chat_id, message_id=message_id)
+    c = bc_counts()
+    cur = draft.get("target", "all")
+    def tbtn(key, label):
+        return {"text": ("✅ " if cur == key else "") + label,
+                "callback_data": f"adm:bctarget:{key}",
+                "style": "success" if cur == key else "primary"}
+    def obtn(key, label):
+        on = bool(draft.get(key))
+        return {"text": f"{'✅' if on else '⬜'} {label}",
+                "callback_data": f"adm:bcopt:{key}"}
+    rows = [
+        [tbtn("all", f"👥 All ({c['all']})"),
+         tbtn("active", f"🟢 Active 7d ({c['active']})")],
+        [tbtn("members", "📢 Members"), tbtn("nonmembers", "👤 Non-members")],
+        [tbtn("specific", "🎯 Specific user"),
+         tbtn("groups", f"👨‍👩‍👧 Groups ({c['groups']})")],
+        [tbtn("channel", f"📣 Post to {channel_name()}")],
+        [obtn("forward", "Forward tag"), obtn("silent", "Silent 🔕")],
+        [obtn("pin", "Pin 📌"), obtn("protect", "Protect 🔒")],
+        [{"text": "🔘 Buttons", "callback_data": "adm:bcbuttons"},
+         {"text": "✏️ Edit text", "callback_data": "adm:bcedit"}],
+        [{"text": "🧪 Send test to me", "callback_data": "adm:bctest",
+          "style": "primary"}],
+        [{"text": "🚀 Send now", "callback_data": "adm:bcsend",
+          "style": "success"},
+         {"text": "🕐 Schedule", "callback_data": "adm:bcsched",
+          "style": "primary"}],
+        [{"text": "❌ Discard draft", "callback_data": "adm:bcdiscard",
+          "style": "danger"},
+         {"text": "⬅️ Broadcast", "callback_data": "adm:bc"}],
+    ]
+    edit_or_send(chat_id,
+        _bc_summary(draft) +
+        "\n\nPin works for channel/groups. Buttons need Copy mode "
+        "(forward tag off). Member counts are checked on the confirm screen.",
+        reply_markup={"inline_keyboard": rows}, message_id=message_id)
+
+def bc_confirm(chat_id, message_id=None):
+    draft = bc_draft()
+    if not draft:
+        return send_bc_panel(chat_id, message_id=message_id)
+    edit_or_send(chat_id, "🔍 Counting recipients…", message_id=message_id)
+    ids, label = bc_resolve(draft)
+    warn = ""
+    if draft.get("target") == "channel":
+        warn = f"\n\n⚠️ This will POST to {channel_name()} publicly."
+    if not ids:
+        return edit_or_send(chat_id,
+            f"❌ No recipients for {label}. Nothing to send.",
+            reply_markup={"inline_keyboard": [[
+                {"text": "⬅️ Back", "callback_data": "adm:bccontrols"}]]},
+            message_id=message_id)
+    edit_or_send(chat_id,
+        f"🚀 Confirm broadcast\n\n{_bc_summary(draft)}\n"
+        f"👥 Recipients: {len(ids)} ({label}){warn}\n\n"
+        "Blocked/banned users are skipped automatically.",
+        reply_markup={"inline_keyboard": [
+            [{"text": f"✅ Yes, send to {len(ids)}",
+              "callback_data": "adm:bcsendok", "style": "success"}],
+            [{"text": "⬅️ Back", "callback_data": "adm:bccontrols"}]]},
+        message_id=message_id)
+
+def bc_scheduled_list(chat_id, message_id=None):
+    docs = list(broadcasts.find({"status": "scheduled"})
+                .sort("run_at", 1).limit(10))
+    rows = [[{"text": f"❌ {_bc_ist(d['run_at'])} — {d.get('snippet','')[:32]}",
+              "callback_data": f"adm:bcschedcancel:{d['_id']}",
+              "style": "danger"}] for d in docs]
+    rows.append([{"text": "⬅️ Broadcast", "callback_data": "adm:bc"}])
+    lines = ["🕐 Scheduled broadcasts\n"]
+    for d in docs:
+        lines.append(f"• {_bc_ist(d['run_at'])} → "
+                     f"{_BC_TARGETS.get(d.get('target'), d.get('target'))}: "
+                     f"{d.get('snippet', '')}")
+    if not docs:
+        lines.append("None scheduled.")
+    else:
+        lines.append("\nTap one to cancel it.")
+    edit_or_send(chat_id, "\n".join(lines),
+                 reply_markup={"inline_keyboard": rows},
+                 message_id=message_id)
+
+def bc_history(chat_id, message_id=None):
+    docs = list(broadcasts.find(
+        {"status": {"$in": ["done", "cancelled", "failed", "interrupted",
+                            "running"]}}).sort("created_at", -1).limit(10))
+    lines = ["🗂 Broadcast history (last 10)\n"]
+    for d in docs:
+        when = _bc_ist(d.get("finished_at") or d.get("created_at")
+                       or time.time())
+        lines.append(
+            f"• {when} [{d.get('status')}] {d.get('label') or d.get('target')}\n"
+            f"  ✅{d.get('sent', 0)} 🚫{d.get('blocked', 0)} "
+            f"❌{d.get('failed', 0)} — {d.get('snippet', '')[:50]}")
+    if not docs:
+        lines.append("No broadcasts yet.")
+    edit_or_send(chat_id, "\n".join(lines),
+        reply_markup={"inline_keyboard": [[
+            {"text": "⬅️ Broadcast", "callback_data": "adm:bc"}]]},
+        message_id=message_id)
+
+def handle_bc_message(msg):
+    """Owner message while a broadcast step is active. True = consumed."""
+    chat_id = msg["chat"]["id"]
+    text = (msg.get("text") or "").strip()
+    st = get_state(ADMIN_ID)
+    step = st.get("step")
+    if step not in _BC_CAPTURE_STEPS:
+        return False
+    if text.lower() in ("/cancel", "cancel"):
+        clear_state(ADMIN_ID)
+        send(chat_id, "❌ Broadcast cancelled.")
+        send_bc_panel(chat_id)
+        return True
+    draft = st.get("bc_draft") or {}
+    if step == "bc_compose":
+        if msg.get("media_group_id"):
+            send(chat_id, "⚠️ Albums are not supported for broadcast — "
+                          "send a single photo/video/file instead.")
+            return True
+        kind, file_id = "other", None
+        for k in ("photo", "video", "animation", "document", "voice",
+                  "audio", "sticker", "video_note"):
+            if msg.get(k):
+                kind = k
+                file_id = (msg[k][-1]["file_id"] if k == "photo"
+                           else msg[k]["file_id"])
+                break
+        if kind == "other" and msg.get("text"):
+            kind = "text"
+        draft = {
+            "src_chat": chat_id, "src_msg": msg["message_id"],
+            "kind": kind, "file_id": file_id,
+            "text": msg.get("text"), "entities": msg.get("entities"),
+            "caption": msg.get("caption"),
+            "caption_entities": msg.get("caption_entities"),
+            "target": draft.get("target", "all"),
+            "target_id": draft.get("target_id"),
+            "forward": False, "silent": False, "pin": False,
+            "protect": False, "preview": True, "buttons": [],
+            "override_text": None,
+        }
+        bc_save_draft(draft)
+        status, detail, _ = bc_send_one(draft, ADMIN_ID)
+        send(chat_id, "👆 Preview (exactly as recipients will see it)"
+             if status == "ok" else
+             f"⚠️ Preview failed: {detail}\nDraft saved anyway — check options.")
+        bc_controls(chat_id)
+        return True
+    if step == "bc_buttons":
+        if text.lower() == "clear":
+            draft["buttons"] = []
+        else:
+            rows, err = parse_bc_buttons(text)
+            if err:
+                send(chat_id, f"❌ {err}\nFormat per line: Text | https://url\n"
+                              "Same row: Text | url || Text2 | url2\n"
+                              "Send again or /cancel:")
+                return True
+            draft["buttons"] = rows
+            if rows:
+                draft["forward"] = False  # buttons need copy/send, not forward
+        bc_save_draft(draft)
+        send(chat_id, f"🔘 Buttons set: "
+                      f"{sum(len(r) for r in draft['buttons'])}")
+        bc_controls(chat_id)
+        return True
+    if step == "bc_edit":
+        draft["override_text"] = None if text.lower() == "reset" else text
+        bc_save_draft(draft)
+        send(chat_id, "✏️ Text updated." if draft["override_text"]
+             else "✏️ Original text restored.")
+        bc_controls(chat_id)
+        return True
+    if step == "bc_userid":
+        if not re.fullmatch(r"-?\d{5,}", text):
+            send(chat_id, "❌ Send a numeric user ID only, or /cancel:")
+            return True
+        draft["target"] = "specific"
+        draft["target_id"] = int(text)
+        bc_save_draft(draft)
+        u = users.find_one({"user_id": int(text)}) or {}
+        send(chat_id, f"🎯 Target user: {text}"
+                      + (f" ({u.get('name','')} @{u.get('username','')})"
+                         if u else " (not in bot users yet)"))
+        bc_controls(chat_id)
+        return True
+    if step == "bc_schedule":
+        ts = parse_bc_schedule(text)
+        if not ts:
+            send(chat_id, "❌ Could not understand that time. Examples:\n"
+                          "30m • 2h • 1d • 14:30 • tomorrow 9:00 • "
+                          "25 Dec 14:30\nSend again or /cancel:")
+            return True
+        doc_id = broadcasts.insert_one({
+            "draft": draft, "target": draft.get("target", "all"),
+            "snippet": _bc_snippet(draft), "status": "scheduled",
+            "run_at": ts, "created_at": time.time()}).inserted_id
+        clear_state(ADMIN_ID)
+        send(chat_id,
+             f"🕐 Scheduled for {_bc_ist(ts)}\n{_bc_summary(draft)}",
+             reply_markup={"inline_keyboard": [[
+                 {"text": "❌ Cancel schedule",
+                  "callback_data": f"adm:bcschedcancel:{doc_id}",
+                  "style": "danger"}],
+                 [{"text": "⬅️ Broadcast", "callback_data": "adm:bc"}]]})
+        return True
+    return False
+
+def handle_bc_callback(action, arg, chat_id, mid):
+    draft = bc_draft()
+    if action == "bc":
+        return send_bc_panel(chat_id, message_id=mid)
+    if action == "bcnew":
+        set_state(ADMIN_ID, step="bc_compose",
+                  bc_draft={"target": "all"})
+        return edit_or_send(chat_id,
+            "✍️ New Broadcast\n\nSend the message to broadcast — text, "
+            "photo, video, file, voice, sticker — or forward any message "
+            "here. Formatting is preserved.\n\n/cancel to stop.",
+            reply_markup={"inline_keyboard": [[
+                {"text": "❌ Cancel", "callback_data": "adm:bc"}]]},
+            message_id=mid)
+    if action == "bccontrols":
+        return bc_controls(chat_id, message_id=mid)
+    if action == "bcschedlist":
+        return bc_scheduled_list(chat_id, message_id=mid)
+    if action == "bchistory":
+        return bc_history(chat_id, message_id=mid)
+    if action == "bcschedcancel":
+        from bson import ObjectId
+        try:
+            r = broadcasts.update_one(
+                {"_id": ObjectId(arg), "status": "scheduled"},
+                {"$set": {"status": "cancelled",
+                          "finished_at": time.time()}})
+            msg = ("❌ Scheduled broadcast cancelled." if r.modified_count
+                   else "⚠️ Already sent or cancelled.")
+        except Exception:
+            msg = "❌ Invalid schedule id."
+        edit_or_send(chat_id, msg, message_id=mid)
+        return bc_scheduled_list(chat_id)
+    if action == "bcstop":
+        ev = _bc_cancel.get(arg)
+        if ev:
+            ev.set()
+            send(chat_id, "⏹ Cancelling broadcast after current message…")
+        else:
+            send(chat_id, "⚠️ That broadcast is not running anymore.")
+        return
+    if not draft or not draft.get("kind"):
+        return send_bc_panel(chat_id, message_id=mid)
+    if action == "bctarget":
+        if arg == "specific":
+            bc_save_draft(draft, step="bc_userid")
+            return edit_or_send(chat_id,
+                "🎯 Send the numeric user ID to broadcast to:\n/cancel to stop.",
+                reply_markup={"inline_keyboard": [[
+                    {"text": "⬅️ Back", "callback_data": "adm:bccontrols"}]]},
+                message_id=mid)
+        draft["target"] = arg
+        bc_save_draft(draft)
+        return bc_controls(chat_id, message_id=mid)
+    if action == "bcopt":
+        if arg == "forward":
+            draft["forward"] = not draft.get("forward")
+            if draft["forward"] and draft.get("buttons"):
+                draft["buttons"] = []  # forwards cannot carry buttons
+        elif arg in ("silent", "pin", "protect"):
+            draft[arg] = not draft.get(arg)
+        bc_save_draft(draft)
+        return bc_controls(chat_id, message_id=mid)
+    if action == "bcbuttons":
+        bc_save_draft(draft, step="bc_buttons")
+        cur = draft.get("buttons") or []
+        cur_txt = "\n".join(" || ".join(f"{b['text']} | {b['url']}"
+                                        for b in row) for row in cur)
+        return edit_or_send(chat_id,
+            "🔘 Send buttons, one row per line:\n\n"
+            "Join Channel | https://t.me/rkgamersbgmi\n"
+            "Open Bot | https://t.me/aihackurbot || Help | https://example.com\n\n"
+            + (f"Current:\n{cur_txt}\n\n" if cur_txt else "")
+            + "Send clear to remove all buttons. /cancel to stop.",
+            reply_markup={"inline_keyboard": [[
+                {"text": "⬅️ Back", "callback_data": "adm:bccontrols"}]]},
+            message_id=mid)
+    if action == "bcedit":
+        bc_save_draft(draft, step="bc_edit")
+        return edit_or_send(chat_id,
+            "✏️ Send the new text/caption (Markdown **bold**, links ok).\n"
+            "Send reset to restore the original. /cancel to stop.",
+            reply_markup={"inline_keyboard": [[
+                {"text": "⬅️ Back", "callback_data": "adm:bccontrols"}]]},
+            message_id=mid)
+    if action == "bctest":
+        status, detail, _ = bc_send_one(draft, ADMIN_ID)
+        send(chat_id, "🧪 Test sent above 👆" if status == "ok"
+             else f"❌ Test failed: {detail}")
+        return bc_controls(chat_id)
+    if action == "bcsend":
+        return bc_confirm(chat_id, message_id=mid)
+    if action == "bcsendok":
+        if bc_start(draft):
+            clear_state(ADMIN_ID)
+            return edit_or_send(chat_id,
+                "🚀 Broadcast started — progress updates coming in this chat.",
+                reply_markup={"inline_keyboard": [[
+                    {"text": "📢 Broadcast", "callback_data": "adm:bc"}]]},
+                message_id=mid)
+        return edit_or_send(chat_id,
+            "⚠️ Another broadcast is already running. Wait for it to finish "
+            "or cancel it, then send again.",
+            reply_markup={"inline_keyboard": [[
+                {"text": "⬅️ Back", "callback_data": "adm:bccontrols"}]]},
+            message_id=mid)
+    if action == "bcsched":
+        bc_save_draft(draft, step="bc_schedule")
+        return edit_or_send(chat_id,
+            "🕐 When should it send? (IST)\n\n"
+            "Examples: 30m • 2h • 1d • 14:30 • tomorrow 9:00 • 25 Dec 14:30\n"
+            "/cancel to stop.",
+            reply_markup={"inline_keyboard": [[
+                {"text": "⬅️ Back", "callback_data": "adm:bccontrols"}]]},
+            message_id=mid)
+    if action == "bcdiscard":
+        clear_state(ADMIN_ID)
+        return send_bc_panel(chat_id, message_id=mid)
+
+
 def handle_guest(msg):
     """Bot API 10.0 guest mode: reply in chats bot is not a member of."""
     text = re.sub(r"@aihackurbot", "", msg.get("text") or "", flags=re.I).strip()
@@ -3271,7 +4053,7 @@ def health_server():
     from http.server import BaseHTTPRequestHandler, HTTPServer
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
-            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-fixsettings")
+            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-broadcast")
         def log_message(self, *a): pass
     HTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), H).serve_forever()
 
@@ -3297,7 +4079,8 @@ def main():
                              (apis, [("name", 1)], True),
                              (user_apis, [("user_id", 1), ("name", 1)], True),
                              (allowed_chats, [("chat_id", 1)], True),
-                             (usage, [("ts", 1)], False)):
+                             (usage, [("ts", 1)], False),
+                             (broadcasts, [("status", 1), ("run_at", 1)], False)):
         try:
             coll.create_index(keys, unique=uniq)
         except Exception as e:
@@ -3308,6 +4091,7 @@ def main():
     except Exception as e:
         print("usage TTL index skip", scrub(e))
     threading.Thread(target=health_server, daemon=True).start()
+    threading.Thread(target=bc_scheduler, daemon=True).start()
     tg("setMyCommands", commands=[
         {"command": "start", "description": "Start / main menu"},
         {"command": "settings", "description": "Language settings"},
