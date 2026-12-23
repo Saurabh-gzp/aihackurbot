@@ -172,7 +172,7 @@ def send_myai_detail(chat_id, user_id, name, message_id=None):
 
 def ai_stream(chat_id, user_id, text):
     """Stream reply via sendMessageDraft (Bot API 9.5), fallback to normal send."""
-    hist = list(history.find({"user_id": user_id}).sort("ts", -1).limit(20))[::-1]
+    hist = list(history.find({"user_id": user_id}).sort("ts", 1))
     msgs = [{"role": "system", "content": system_prompt(user_lang(user_id))}]
     msgs += [{"role": h["role"], "content": h["content"]} for h in hist]
     msgs.append({"role": "user", "content": text})
@@ -181,7 +181,7 @@ def ai_stream(chat_id, user_id, text):
         try:
             with requests.post(api["base_url"].rstrip("/") + "/chat/completions",
                 headers={"Authorization": f"Bearer {api['api_key']}"},
-                json={"model": api["model"], "messages": msgs, "max_tokens": 2000, "stream": True},
+                json={"model": api["model"], "messages": fit_history(list(msgs), api.get("context_length")), "stream": True},
                 timeout=180, stream=True) as r:
                 if r.status_code != 200:
                     continue
@@ -218,7 +218,7 @@ def ai_stream(chat_id, user_id, text):
     return False
 
 def ai_reply(user_id, text):
-    hist = list(history.find({"user_id": user_id}).sort("ts", -1).limit(20))[::-1]
+    hist = list(history.find({"user_id": user_id}).sort("ts", 1))
     msgs = [{"role": "system", "content": system_prompt(user_lang(user_id))}]
     msgs += [{"role": h["role"], "content": h["content"]} for h in hist]
     msgs.append({"role": "user", "content": text})
@@ -227,7 +227,7 @@ def ai_reply(user_id, text):
         try:
             r = requests.post(api["base_url"].rstrip("/") + "/chat/completions",
                 headers={"Authorization": f"Bearer {api['api_key']}"},
-                json={"model": api["model"], "messages": msgs, "max_tokens": 2000},
+                json={"model": api["model"], "messages": fit_history(list(msgs), api.get("context_length"))},
                 timeout=120)
             data = r.json()
             reply = clean_reply(data["choices"][0]["message"].get("content") or "")
@@ -313,6 +313,34 @@ def normalize_base(url):
 
 def mask_key(key):
     return "••••" + key[-4:] if len(key) > 4 else "••••"
+
+def model_context(base_url, api_key, model):
+    """Real context limit from provider /models metadata, if given."""
+    try:
+        r = requests.get(base_url.rstrip("/") + "/models",
+                         headers={"Authorization": f"Bearer {api_key}"}, timeout=20)
+        for m in r.json().get("data", []):
+            if m.get("id") == model:
+                for k in ("context_length", "max_model_len", "context_window",
+                          "max_context_length", "input_token_limit"):
+                    v = m.get(k) or (m.get("top_provider") or {}).get(k)
+                    if isinstance(v, int) and v > 0:
+                        return v
+    except Exception:
+        pass
+    return None
+
+def fit_history(msgs, ctx):
+    """No artificial limit: send full history; only trim oldest if it
+    exceeds the model's real context window (leave room for reply)."""
+    if not ctx:
+        return msgs
+    budget = int(ctx * 0.85) * 4  # chars approx, reserve 15% for reply
+    total = sum(len(m["content"]) for m in msgs if isinstance(m["content"], str))
+    while total > budget and len(msgs) > 2:
+        removed = msgs.pop(1)  # oldest after system prompt
+        total -= len(removed["content"]) if isinstance(removed["content"], str) else 0
+    return msgs
 
 def fetch_models(base_url, api_key):
     """GET {base}/models -> (model_id list, error string)."""
@@ -474,6 +502,7 @@ def finish_model_choice(chat_id, user_id, model, message_id=None):
     prio = (last["priority"] + 1) if last else 1
     apis.insert_one({"name": st["name"], "base_url": st["base_url"],
                      "api_key": st["api_key"], "model": model, "caps": detect_caps(model),
+                  "context_length": model_context(st["base_url"], st["api_key"], model),
                      "priority": prio, "enabled": True})
     clear_state(user_id)
     send_api_list(chat_id, message_id=message_id)
@@ -751,7 +780,7 @@ def handle(msg):
                 try:
                     r = requests.post(api["base_url"].rstrip("/") + "/chat/completions",
                         headers={"Authorization": f"Bearer {api['api_key']}"},
-                        json={"model": api["model"], "messages": msgs, "max_tokens": 1500}, timeout=120)
+                        json={"model": api["model"], "messages": msgs}, timeout=120)
                     reply = clean_reply(r.json()["choices"][0]["message"].get("content") or "")
                     if reply:
                         send(chat_id, reply); done = True; break
@@ -956,6 +985,7 @@ def finish_myai(chat_id, user_id, model, message_id=None):
     user_apis.update_one({"user_id": user_id, "name": st["name"]},
         {"$set": {"user_id": user_id, "name": st["name"], "base_url": st["base_url"],
                   "api_key": st["api_key"], "model": model, "caps": detect_caps(model),
+                  "context_length": model_context(st["base_url"], st["api_key"], model),
                   "enabled": True}}, upsert=True)
     clear_state(user_id)
     send(chat_id, f"✅ Your API '{st['name']}' is connected! Your chat will now run on your model, without limits.")
