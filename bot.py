@@ -2839,7 +2839,74 @@ def _is_content_filter(detail):
     outage): friendly message, stats only, never owner-alert."""
     return bool(_CONTENT_FILTER_RE.search(detail or ""))
 
-def _image_call(api, prompt, raw_image):
+IMAGE_CALL_BUDGET = 180   # total cap for ONE image model call (all variants)
+IMAGE_TOTAL_BUDGET = 240  # watchdog: whole create/edit, then user is told
+IMAGE_TICK_SECS = 5       # waiting-message elapsed update interval
+
+def _tg_edit_wait(chat_id, message_id, text):
+    """One waiting-message edit -> (ok, description, retry_after).
+    Raw SESSION call with a short timeout, NOT tg(): tg() sleeps up to
+    30s on a 429 and waits 30s on network errors, which froze the
+    elapsed timer on screen; it also owner-alerts on edit failures.
+    A ticker edit is cosmetic — never alert, never stall the ticker."""
+    try:
+        r = SESSION.post(f"{TG}/editMessageText", timeout=(5, 10), json={
+            "chat_id": chat_id, "message_id": message_id, "text": text}).json()
+    except Exception as e:
+        return False, f"network: {scrub(e)}", 0
+    if isinstance(r, dict) and r.get("ok"):
+        return True, "", 0
+    desc = str((r or {}).get("description", "edit failed")) \
+        if isinstance(r, dict) else "edit failed"
+    retry = 0
+    if isinstance(r, dict) and r.get("error_code") == 429:
+        retry = min(int((r.get("parameters") or {}).get("retry_after", 5)), 20)
+    return False, desc, retry
+
+def _image_wait_ticker(chat_id, state, wait_text, stop_event, t_start,
+                       interval=IMAGE_TICK_SECS):
+    """Tick elapsed seconds onto the waiting message until stop_event.
+    state = {"mid": message_id, "replaced": bool} — shared with the
+    caller so it deletes the CURRENT waiting message at the end.
+    Never dies: every edit/send is guarded; a failed edit sends ONE
+    replacement waiting message and keeps ticking on that. (Old ticker
+    called tg() unguarded: a non-dict Telegram reply or any exception
+    killed the daemon thread silently and the timer froze on screen,
+    e.g. stuck at "(22s)" while generation ran on.)"""
+    fails = 0
+    while not stop_event.wait(interval):
+        try:
+            text = f"{wait_text} ({int(time.time() - t_start)}s)"
+            mid = state.get("mid")
+            if not mid:
+                continue
+            ok, desc, retry = _tg_edit_wait(chat_id, mid, text)
+            if ok or "message is not modified" in desc.lower():
+                fails = 0
+                continue
+            if retry:  # flood limit: back off, keep ticking after
+                print(f"image ticker 429, backing off {retry}s")
+                if stop_event.wait(retry):
+                    break
+                continue
+            fails += 1
+            print(f"image ticker edit failed ({fails}): {desc[:120]}")
+            if not state.get("replaced"):
+                # Waiting message is gone/uneditable: replace it ONCE.
+                try:
+                    m = send(chat_id, text)
+                    new_mid = (m or {}).get("result", {}).get("message_id")
+                except Exception as e:
+                    new_mid = None
+                    print("image ticker replacement failed:", scrub(e))
+                if new_mid:
+                    state["mid"] = new_mid
+                    state["replaced"] = True
+                    fails = 0
+        except Exception as e:  # ticker must survive anything
+            print("image ticker error (continuing):", scrub(e))
+
+def _image_call(api, prompt, raw_image, budget=IMAGE_CALL_BUDGET):
     """One image attempt -> (bytes|None, status, detail).
     Edit variant 1 (official SenseNova shape): POST /images/edits JSON
     {model, images:[data-url, ...up to 5], prompt, n=1, size, watermark,
@@ -2852,12 +2919,18 @@ def _image_call(api, prompt, raw_image):
     live). On a 400 invalid-arguments, retry that variant once with
     768px JPEG + prompt truncated to 500 chars. Create: generations.
     SenseNova-only params (size/watermark/prompt_extend/response_format)
-    are sent only to SenseNova bases. Timeout 180s (~30s generation).
+    are sent only to SenseNova bases. TOTAL budget (default 180s) is
+    shared by ALL variants — previously each variant got its own 180s,
+    so one call could hang ~10min across fallbacks.
     Detail joins ALL variant errors so owner alerts show every failure,
     not just the last variant tried."""
     import io, base64
     base = api["base_url"].rstrip("/")
     hdr = {"Authorization": f"Bearer {api['api_key']}"}
+    _deadline = time.time() + max(10, budget)
+    def _timeout():
+        # (connect, read); read shrinks as the budget burns down.
+        return (10, max(5, _deadline - time.time()))
 
     def _data_url(data_img):
         return "data:image/jpeg;base64," + \
@@ -2868,19 +2941,20 @@ def _image_call(api, prompt, raw_image):
                    "prompt": pr, "n": 1}
         payload.update(_sensenova_image_params(base, editing=True))
         return lambda: SESSION.post(
-            base + "/images/edits", headers=hdr, timeout=180, json=payload)
+            base + "/images/edits", headers=hdr, timeout=_timeout(),
+            json=payload)
 
     def _gen_ref(data_img, pr):
         payload = {"model": api["model"], "prompt": pr, "n": 1,
                    "image": _data_url(data_img)}
         payload.update(_sensenova_image_params(base, editing=True))
         return lambda: SESSION.post(
-            base + "/images/generations", headers=hdr, timeout=180,
+            base + "/images/generations", headers=hdr, timeout=_timeout(),
             json=payload)
 
     def _multipart(data_img, pr):
         return lambda: SESSION.post(
-            base + "/images/edits", headers=hdr, timeout=180,
+            base + "/images/edits", headers=hdr, timeout=_timeout(),
             files={"image": ("photo.jpg", io.BytesIO(data_img),
                              "image/jpeg")},
             data={"model": api["model"], "prompt": pr, "n": "1"})
@@ -2898,7 +2972,7 @@ def _image_call(api, prompt, raw_image):
         payload = {"model": api["model"], "prompt": prompt, "n": 1}
         payload.update(_sensenova_image_params(base))
         variants.append(("generations", lambda: SESSION.post(
-            base + "/images/generations", headers=hdr, timeout=180,
+            base + "/images/generations", headers=hdr, timeout=_timeout(),
             json=payload)))
     status, errors = 0, []
     i = 0
@@ -2906,6 +2980,10 @@ def _image_call(api, prompt, raw_image):
     while i < len(variants):
         name, call = variants[i]
         i += 1
+        if time.time() >= _deadline:
+            status = 408
+            errors.append(f"{name}: timeout after {int(budget)}s budget")
+            break
         try:
             r = call()
             status = r.status_code
@@ -2938,9 +3016,14 @@ def _image_call(api, prompt, raw_image):
             if status not in (400, 404, 405, 422, 501):
                 break  # auth/rate/server: variant retry won't help
         except Exception as e:
-            status = 0
-            errors.append(f"{name}: {scrub(e)}"[:220])
-            break
+            timed_out = isinstance(e, requests.exceptions.Timeout) \
+                or time.time() >= _deadline
+            status = 408 if timed_out else 0
+            errors.append(f"{name}: "
+                          + (f"timeout after {int(budget)}s budget"
+                             if timed_out else scrub(e)))
+            errors[-1] = errors[-1][:220]
+            break  # timeout/network: more variants would only burn budget
     return None, status, " | ".join(errors)[:700] or "no variant tried"
 def image_auto_enhance_on():
     """Owner toggle (default ON): expand short / filter-rejected image
@@ -2958,7 +3041,7 @@ ENHANCE_SYSTEM = (
     "For an edit instruction, write a clear edit instruction that keeps "
     "the rest of the photo unchanged.")
 
-def enhance_image_prompt(prompt, editing=False, user_id=None):
+def enhance_image_prompt(prompt, editing=False, user_id=None, deadline=None):
     """Internal chat-model call -> detailed prompt, or None on failure.
     Best-effort: never alerts owner, never blocks image generation."""
     try:
@@ -2969,6 +3052,8 @@ def enhance_image_prompt(prompt, editing=False, user_id=None):
                 seen.add(k); attempts.append(a)
         kind = "Edit instruction" if editing else "Image prompt"
         for api in attempts[:3]:
+            if deadline and time.time() > deadline - 30:
+                break  # leave the image model its time; suffix fallback
             t0 = time.time()
             try:
                 r = SESSION.post(
@@ -2978,7 +3063,8 @@ def enhance_image_prompt(prompt, editing=False, user_id=None):
                         {"role": "system", "content": ENHANCE_SYSTEM},
                         {"role": "user",
                          "content": f"{kind}: {prompt}"}]},
-                    timeout=25)
+                    timeout=max(5, min(25, deadline - time.time()))
+                    if deadline else 25)
                 content, _reason = extract_delta(r.json())
                 text = clean_reply(content).strip().strip('"').strip()
                 text = re.sub(r"\s+", " ", text)[:700].strip()
@@ -3004,8 +3090,10 @@ def enhance_image_prompt(prompt, editing=False, user_id=None):
 
 def generate_image_reply(chat_id, user_id, hist_key, prompt, raw_image=None):
     """🎨 Create (prompt) or edit (photo+prompt) via image-purpose models.
-    Waiting message while generating; friendly error; owner alert only
-    when every image model failed (deferred-failure logic)."""
+    Waiting message ticks elapsed seconds every 5s; a 240s watchdog caps
+    the whole thing (one model call <=180s across its variants) so the
+    user is never left staring at a frozen timer. Friendly errors;
+    owner alert only when every image model failed."""
     prompt = (prompt or "").strip()
     if not prompt:
         send(chat_id, "🎨 Tell me what to create/edit — send a prompt, "
@@ -3023,104 +3111,160 @@ def generate_image_reply(chat_id, user_id, hist_key, prompt, raw_image=None):
     tg("sendChatAction", chat_id=chat_id, action="upload_photo")
     wait_text = ("🎨 Editing your image… please wait ⏳" if raw_image
                  else "🎨 Creating your image… please wait ⏳")
+    t_start = time.time()
+    deadline = t_start + IMAGE_TOTAL_BUDGET
     m = send(chat_id, wait_text)
-    wait_mid = (m or {}).get("result", {}).get("message_id")
-    # Generation takes ~30s: tick elapsed time on the waiting message.
+    wait_state = {"mid": (m or {}).get("result", {}).get("message_id"),
+                  "replaced": False}
     _wait_stop = threading.Event()
-    if wait_mid:
-        def _wait_tick(t_start=time.time()):
-            while not _wait_stop.wait(10):
-                tg("editMessageText", chat_id=chat_id, message_id=wait_mid,
-                   text=f"{wait_text} ({int(time.time() - t_start)}s)")
-        threading.Thread(target=_wait_tick, daemon=True).start()
-    last_err = ""
-    failures = []
-    # Image API has no system role: owner image style/instructions (and,
-    # only if owner enabled it, main chat prompt) ride inside the prompt.
-    # Caption/history below keep the user's original prompt.
-    # Auto-enhance (owner toggle, default ON): SenseNova-style filters
-    # reject terse prompts, so short prompts are expanded first, and a
-    # filter rejection triggers one expand-and-retry on the same model.
-    _enhance_tried = False
-    def _enhanced_eff_prompt():
-        nonlocal _enhance_tried
-        _enhance_tried = True
-        enhanced = enhance_image_prompt(prompt, editing=bool(raw_image),
-                                        user_id=user_id)
-        if not enhanced:  # enhance failed: detail suffix still helps
-            enhanced = prompt.rstrip(".") + \
-                ", detailed, high quality, natural lighting"
-            print(f"image prompt suffix fallback: {enhanced[:200]!r}")
-        return effective_image_prompt(enhanced)
-    if image_auto_enhance_on() and len(prompt.split()) < 8:
-        eff_prompt = _enhanced_eff_prompt()
-    else:
-        eff_prompt = effective_image_prompt(prompt)
-    for api in attempts[:8]:
-      for _retry in range(2):
-        t0 = time.time()
-        img, status, detail = _image_call(api, eff_prompt, raw_image)
-        record_result(api, bool(img), status, (time.time() - t0) * 1000,
-                      user_id=user_id, kind="image",
-                      detail="" if img else detail)
-        if img:
-            _wait_stop.set()
-            import io
-            r = SESSION.post(f"{TG}/sendPhoto",
-                data={"chat_id": chat_id,
-                      "caption": f"🎨 {prompt}"[:1000]},
-                files={"photo": ("image.jpg", io.BytesIO(img), "image/jpeg")},
-                timeout=120)
-            if wait_mid:
-                tg("deleteMessage", chat_id=chat_id, message_id=wait_mid)
-            if r.status_code == 200:
-                try:
-                    history.insert_many([
-                        {"user_id": hist_key, "role": "user", "media": True,
-                         "content": f"[image {'edit' if raw_image else 'create'}] {prompt}",
-                         "ts": time.time()},
-                        {"user_id": hist_key, "role": "assistant",
-                         "media": True,
-                         "content": "[generated image]", "ts": time.time()}])
-                except Exception:
-                    pass
-                return True
-            last_err = f"Telegram sendPhoto HTTP {r.status_code}"
-            owner_alert("Image send", last_err)
-            send(chat_id, "⚠️ Image was created but could not be sent — "
-                          "please try again.")
-            return False
-        last_err = detail
-        failures.append(detail)
-        if (_retry == 0 and _is_content_filter(detail)
-                and "sensitive" not in detail.lower()
-                and image_auto_enhance_on() and not _enhance_tried):
-            # Prompt-filter block: expand + retry once. A "sensitive
-            # image" block is about the photo itself — expanding the
-            # prompt cannot help, so it goes straight to the friendly
-            # filter message below with no owner alert.
+    _abandoned = threading.Event()  # watchdog fired: worker result ignored
+    if wait_state["mid"]:
+        threading.Thread(target=_image_wait_ticker, daemon=True,
+                         args=(chat_id, wait_state, wait_text,
+                               _wait_stop, t_start)).start()
+    outcome = {}
+
+    def _work():
+        last_err, failures = "", []
+        # Image API has no system role: owner image style/instructions
+        # (and, only if owner enabled it, main chat prompt) ride inside
+        # the prompt. Caption/history keep the user's original prompt.
+        # Auto-enhance (owner toggle, default ON): SenseNova-style
+        # filters reject terse prompts, so short prompts are expanded
+        # first, and a filter rejection triggers one expand-and-retry.
+        _enhance_tried = False
+        def _enhanced_eff_prompt():
+            nonlocal _enhance_tried
+            _enhance_tried = True
+            enhanced = enhance_image_prompt(
+                prompt, editing=bool(raw_image), user_id=user_id,
+                deadline=deadline)
+            if not enhanced:  # enhance failed: detail suffix still helps
+                enhanced = prompt.rstrip(".") + \
+                    ", detailed, high quality, natural lighting"
+                print(f"image prompt suffix fallback: {enhanced[:200]!r}")
+            return effective_image_prompt(enhanced)
+        if image_auto_enhance_on() and len(prompt.split()) < 8:
             eff_prompt = _enhanced_eff_prompt()
-            continue  # retry same model once with expanded prompt
-        break
-    _wait_stop.set()
-    if wait_mid:
-        tg("deleteMessage", chat_id=chat_id, message_id=wait_mid)
-    if failures and all(_is_content_filter(f) for f in failures):
-        # Safety-filter block: normal, stats already logged above.
-        # No owner alert, no provider-failure flush.
-        send(chat_id, "⚠️ This request was blocked by the image model's "
-                      "safety filter. Try a different prompt/photo.")
+        else:
+            eff_prompt = effective_image_prompt(prompt)
+        for api in attempts[:8]:
+          for _retry in range(2):
+            remaining = deadline - time.time()
+            if remaining <= 5 or _abandoned.is_set():
+                failures.append("timeout: overall "
+                                f"{IMAGE_TOTAL_BUDGET}s budget used")
+                last_err = failures[-1]
+                break
+            t0 = time.time()
+            img, status, detail = _image_call(
+                api, eff_prompt, raw_image,
+                budget=min(IMAGE_CALL_BUDGET, remaining))
+            record_result(api, bool(img), status,
+                          (time.time() - t0) * 1000,
+                          user_id=user_id, kind="image",
+                          detail="" if img else detail)
+            if img:
+                if _abandoned.is_set():
+                    return False  # watchdog already told the user
+                import io
+                r = SESSION.post(f"{TG}/sendPhoto",
+                    data={"chat_id": chat_id,
+                          "caption": f"🎨 {prompt}"[:1000]},
+                    files={"photo": ("image.jpg", io.BytesIO(img),
+                                     "image/jpeg")},
+                    timeout=60)
+                if r.status_code == 200:
+                    try:
+                        history.insert_many([
+                            {"user_id": hist_key, "role": "user",
+                             "media": True,
+                             "content": f"[image {'edit' if raw_image else 'create'}] {prompt}",
+                             "ts": time.time()},
+                            {"user_id": hist_key, "role": "assistant",
+                             "media": True,
+                             "content": "[generated image]",
+                             "ts": time.time()}])
+                    except Exception:
+                        pass
+                    return True
+                last_err = f"Telegram sendPhoto HTTP {r.status_code}"
+                if not _abandoned.is_set():
+                    owner_alert("Image send", last_err)
+                    send(chat_id, "⚠️ Image was created but could not "
+                                  "be sent — please try again.")
+                return False
+            last_err = detail
+            failures.append(detail)
+            if (_retry == 0 and _is_content_filter(detail)
+                    and "sensitive" not in detail.lower()
+                    and image_auto_enhance_on() and not _enhance_tried
+                    and deadline - time.time() > 40):
+                # Prompt-filter block: expand + retry once. A "sensitive
+                # image" block is about the photo itself — expanding
+                # cannot help; it goes straight to the friendly filter
+                # message below with no owner alert (fast, no hang).
+                eff_prompt = _enhanced_eff_prompt()
+                continue
+            break
+          if _abandoned.is_set() or deadline - time.time() <= 5:
+              break
+        if _abandoned.is_set():
+            return False
+        if failures and all(_is_content_filter(f) for f in failures):
+            # Safety-filter block: normal, stats already logged above.
+            # No owner alert, no provider-failure flush.
+            send(chat_id, "⚠️ This request was blocked by the image "
+                          "model's safety filter. Try a different "
+                          "prompt/photo.")
+            return False
+        _flush_provider_failures(attempts[0].get("_req_id"))
+        owner_alert("Image generation - all models failed", last_err,
+                    throttle_key="image|alldown")
+        # Friendly message for everyone (owner included): raw provider
+        # detail goes only to the owner alert above, never into chat.
+        timed_out = "timeout" in (last_err or "").lower()
+        send(chat_id, ("⚠️ The image model took too long and timed "
+                       "out — please try again in a minute."
+                       if timed_out else
+                       "⚠️ Sorry, the image could not be created right "
+                       "now — there's a lot of rush. Please try again "
+                       "in a minute")
+                      + (" (full error detail sent to your owner "
+                         "alerts)." if user_id == ADMIN_ID else "."))
         return False
-    _flush_provider_failures(attempts[0].get("_req_id"))
-    owner_alert("Image generation - all models failed", last_err,
-                throttle_key="image|alldown")
-    # Friendly message for everyone (owner included): raw provider
-    # detail goes only to the owner alert above, never into chat.
-    send(chat_id, "⚠️ Sorry, the image could not be created right now — "
-                  "there's a lot of rush. Please try again in a minute"
-                  + (" (full error detail sent to your owner alerts)."
-                     if user_id == ADMIN_ID else "."))
-    return False
+
+    def _run():
+        try:
+            outcome["ok"] = _work()
+        except Exception as e:
+            outcome["error"] = e
+            print("image generation crashed:", scrub(e))
+    worker = threading.Thread(target=_run, daemon=True)
+    worker.start()
+    worker.join(max(1, deadline - time.time()))
+    timed_out = worker.is_alive()
+    if timed_out:
+        _abandoned.set()  # late result/photo from worker is ignored
+    _wait_stop.set()
+    if wait_state.get("mid"):
+        tg("deleteMessage", chat_id=chat_id,
+           message_id=wait_state["mid"])
+    if timed_out:
+        owner_alert("Image generation watchdog",
+                    f"exceeded {IMAGE_TOTAL_BUDGET}s, user informed, "
+                    f"prompt={prompt[:120]!r}",
+                    throttle_key="image|watchdog")
+        send(chat_id, "⚠️ The image model took too long and timed "
+                      "out — please try again in a minute.")
+        return False
+    if "error" in outcome:
+        owner_alert("Image generation crash", outcome["error"],
+                    throttle_key="image|crash")
+        send(chat_id, "⚠️ Sorry, the image could not be created right "
+                      "now — please try again in a minute.")
+        return False
+    return bool(outcome.get("ok"))
 
 def _ffmpeg_exe():
     import shutil
@@ -5233,7 +5377,7 @@ def health_server():
     from http.server import BaseHTTPRequestHandler, HTTPServer
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
-            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-imgsettings")
+            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-ticker")
         def log_message(self, *a): pass
     HTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), H).serve_forever()
 
