@@ -56,6 +56,56 @@ def get_image_system_prompt():
 def image_use_main_prompt():
     return bool(cfg("image_use_main_prompt", False))
 
+# 🎨 Image settings (owner panel). SenseNova official image params:
+# size "2048x2048" style (multiples of 32, 512-4096, aspect <= 3:1,
+# 2K/4K), watermark=false = no watermark (free beta),
+# prompt_extend=true = provider-side prompt optimization (their default),
+# response_format url (24h) or b64_json. These params are ONLY sent to
+# SenseNova bases — other providers may reject unknown fields.
+IMAGE_SIZES = [  # (key, label, size value or None=auto)
+    ("auto", "Auto", None),
+    ("sq", "1:1 2048×2048", "2048x2048"),
+    ("wide", "16:9 2048×1152", "2048x1152"),
+    ("tall", "9:16 1152×2048", "1152x2048"),
+    ("p23", "2:3 1280×1920", "1280x1920"),
+    ("l32", "3:2 1920×1280", "1920x1280"),
+    ("4k", "4K 4096×4096", "4096x4096"),
+]
+
+def image_size_choice():
+    """(key, label, size|None) for the owner's chosen image size."""
+    key = cfg("image_size", "auto")
+    for k, label, size in IMAGE_SIZES:
+        if k == key:
+            return k, label, size
+    return IMAGE_SIZES[0]
+
+def image_watermark_on():
+    """Default OFF = no watermark (watermark=false always sent)."""
+    return bool(cfg("image_watermark", False))
+
+def image_prompt_extend_on():
+    """SenseNova prompt_extend (their own prompt optimization), default ON."""
+    return bool(cfg("image_prompt_extend", True))
+
+def _is_sensenova_base(base):
+    return "sensenova" in (base or "").lower()
+
+def _sensenova_image_params(base, editing=False):
+    """Official SenseNova image params, or {} for other providers.
+    watermark is ALWAYS sent (false unless owner turned it ON)."""
+    if not _is_sensenova_base(base):
+        return {}
+    _key, _label, size = image_size_choice()
+    params = {"watermark": image_watermark_on(),
+              "prompt_extend": image_prompt_extend_on(),
+              "response_format": "b64_json"}
+    if size:
+        params["size"] = size
+    elif editing:
+        params["size"] = "auto"  # official edits shape; generations omits
+    return params
+
 def effective_image_prompt(prompt):
     """User image prompt with owner style/instructions prepended."""
     parts = []
@@ -1688,7 +1738,7 @@ def admin_panel_markup():
         [{"text": "📋 My APIs", "callback_data": "adm:list", "style": "primary"},
          {"text": "📊 Stats", "callback_data": "adm:stats", "style": "primary"}],
         [{"text": "📝 System Prompt", "callback_data": "adm:sysprompt", "style": "primary"},
-         {"text": "🎨 Image Prompt", "callback_data": "adm:imgsys", "style": "primary"}],
+         {"text": "🎨 Image Settings", "callback_data": "adm:imgsys", "style": "primary"}],
         [{"text": "🧹 Clear All Chats", "callback_data": "adm:clearall", "style": "danger"}],
         [{"text": "👥 Users", "callback_data": "adm:users", "style": "primary"},
          {"text": "🔧 Maintenance", "callback_data": "adm:maint", "style": "danger"}],
@@ -2134,7 +2184,26 @@ def send_image_sysprompt(chat_id, message_id=None):
     preview = cur if len(cur) <= 1000 else cur[:1000] + f"\n… ({len(cur)} chars total, first {IMG_SYS_MAX} used)"
     main_on = image_use_main_prompt()
     enhance_on = image_auto_enhance_on()
+    size_key, size_label, _size = image_size_choice()
+    wm_on = image_watermark_on()
+    extend_on = image_prompt_extend_on()
+    size_rows = []
+    row = []
+    for k, label, _s in IMAGE_SIZES:
+        row.append({"text": f"{'✅ ' if k == size_key else ''}{label}",
+                    "callback_data": f"adm:imgsize:{k}"})
+        if len(row) == 2:
+            size_rows.append(row); row = []
+    if row:
+        size_rows.append(row)
     edit_or_send(chat_id,
+        "🎨 Image Settings\n\n"
+        f"📐 Size: {size_label}\n"
+        f"💧 Watermark: {'ON' if wm_on else 'OFF (no watermark)'}\n"
+        f"✨ Prompt extend (provider prompt optimization): "
+        f"{'ON' if extend_on else 'OFF'}\n"
+        "Size/watermark/prompt-extend are SenseNova official params, "
+        "sent only to SenseNova providers.\n\n"
         "🎨 Image System Prompt\n\n"
         "Image models have no system role — only a prompt field. "
         "This text is prepended to every image create/edit prompt as "
@@ -2149,7 +2218,13 @@ def send_image_sysprompt(chat_id, message_id=None):
         "image generation or trigger the safety filter. Keep OFF unless "
         "you really want it. Prepended text is capped at "
         f"{IMG_SYS_MAX} chars.",
-        reply_markup={"inline_keyboard": [
+        reply_markup={"inline_keyboard": size_rows + [
+            [{"text": f"{'✅' if wm_on else '⬜'} 💧 Watermark: "
+                      f"{'ON' if wm_on else 'OFF'}",
+              "callback_data": "adm:imgwatermark"},
+             {"text": f"{'✅' if extend_on else '⬜'} ✨ Prompt extend: "
+                      f"{'ON' if extend_on else 'OFF'}",
+              "callback_data": "adm:imgextend"}],
             [{"text": "✏️ Change Image Prompt", "callback_data": "adm:imgsyschange"}],
             [{"text": "🗑 Clear Image Prompt", "callback_data": "adm:imgsysclear"}],
             [{"text": f"{'✅' if main_on else '⬜'} Use main system prompt: "
@@ -2755,7 +2830,8 @@ def _extract_image_bytes(data):
 
 _CONTENT_FILTER_RE = re.compile(
     r"inappropriate input/output|rejected for security|content[_ ]?filter|"
-    r"safety filter|content[_ ]policy|moderation|sensitive content|"
+    r"safety filter|content[_ ]policy|moderation|"
+    r"sensitive (?:image|photo|picture|input|output|content)|"
     r"blocked by.*(?:safety|filter|policy)", re.I)
 
 def _is_content_filter(detail):
@@ -2765,45 +2841,68 @@ def _is_content_filter(detail):
 
 def _image_call(api, prompt, raw_image):
     """One image attempt -> (bytes|None, status, detail).
-    Edit: JSON /images/generations with the photo as data-URL in "image"
-    FIRST (live-verified SenseNova u1.6-lite shape, ~26s; its multipart
-    /images/edits 400s). Input always force-converted to JPEG <=1024px
-    (PNG/1536px passthrough got 400 invalid arguments live). On a 400
-    invalid-arguments from that variant, retry once with 768px JPEG +
-    prompt truncated to 500 chars, then multipart /images/edits as last
-    fallback for other providers on shape errors (400/404/405/422/501).
-    Create: generations. Timeout 180s (generation takes ~30s).
+    Edit variant 1 (official SenseNova shape): POST /images/edits JSON
+    {model, images:[data-url, ...up to 5], prompt, n=1, size, watermark,
+    prompt_extend, response_format} — images ARRAY, not multipart (our
+    old multipart shape was wrong and 400'd). Variant 2: JSON
+    /images/generations with the photo as data-URL in "image"
+    (live-verified earlier, ~26s). Variant 3: multipart /images/edits
+    as last fallback for other providers. Input always force-converted
+    to JPEG <=1024px (PNG/1536px passthrough got 400 invalid arguments
+    live). On a 400 invalid-arguments, retry that variant once with
+    768px JPEG + prompt truncated to 500 chars. Create: generations.
+    SenseNova-only params (size/watermark/prompt_extend/response_format)
+    are sent only to SenseNova bases. Timeout 180s (~30s generation).
     Detail joins ALL variant errors so owner alerts show every failure,
     not just the last variant tried."""
     import io, base64
     base = api["base_url"].rstrip("/")
     hdr = {"Authorization": f"Bearer {api['api_key']}"}
 
-    def _gen_ref(data_img, pr):
-        data_url = "data:image/jpeg;base64," + \
+    def _data_url(data_img):
+        return "data:image/jpeg;base64," + \
             base64.b64encode(data_img).decode()
+
+    def _edits_json(data_img, pr):
+        payload = {"model": api["model"], "images": [_data_url(data_img)],
+                   "prompt": pr, "n": 1}
+        payload.update(_sensenova_image_params(base, editing=True))
+        return lambda: SESSION.post(
+            base + "/images/edits", headers=hdr, timeout=180, json=payload)
+
+    def _gen_ref(data_img, pr):
+        payload = {"model": api["model"], "prompt": pr, "n": 1,
+                   "image": _data_url(data_img)}
+        payload.update(_sensenova_image_params(base, editing=True))
         return lambda: SESSION.post(
             base + "/images/generations", headers=hdr, timeout=180,
-            json={"model": api["model"], "prompt": pr, "n": 1,
-                  "image": data_url})
+            json=payload)
+
+    def _multipart(data_img, pr):
+        return lambda: SESSION.post(
+            base + "/images/edits", headers=hdr, timeout=180,
+            files={"image": ("photo.jpg", io.BytesIO(data_img),
+                             "image/jpeg")},
+            data={"model": api["model"], "prompt": pr, "n": "1"})
 
     variants = []  # (name, call)
     data_img = None
     if raw_image:
         data_img, _mime = _shrink_image(raw_image, 1024, force=True)
+        variants.append(("edits-json", _edits_json(data_img, prompt)))
         variants.append(("generations-json-ref",
                          _gen_ref(data_img, prompt)))
-        variants.append(("edits-multipart", lambda: SESSION.post(
-            base + "/images/edits", headers=hdr, timeout=180,
-            files={"image": ("photo.jpg", io.BytesIO(data_img),
-                             "image/jpeg")},
-            data={"model": api["model"], "prompt": prompt, "n": "1"})))
+        variants.append(("edits-multipart",
+                         _multipart(data_img, prompt)))
     else:
+        payload = {"model": api["model"], "prompt": prompt, "n": 1}
+        payload.update(_sensenova_image_params(base))
         variants.append(("generations", lambda: SESSION.post(
             base + "/images/generations", headers=hdr, timeout=180,
-            json={"model": api["model"], "prompt": prompt, "n": 1})))
+            json=payload)))
     status, errors = 0, []
     i = 0
+    _small_retried = False
     while i < len(variants):
         name, call = variants[i]
         i += 1
@@ -2824,13 +2923,17 @@ def _image_call(api, prompt, raw_image):
             errors.append(detail)
             if _is_content_filter(detail):
                 break  # safety block: other variant would block too
-            if (name == "generations-json-ref" and status == 400
+            if (name in ("edits-json", "generations-json-ref")
+                    and not _small_retried and status == 400
                     and "invalid" in detail.lower()):
-                # SenseNova shape/size/prompt-length rejection: one
-                # smaller+shorter retry before the multipart fallback.
+                # Shape/size/prompt-length rejection: one smaller+shorter
+                # retry of the same variant before the next fallback.
+                _small_retried = True
                 small, _m = _shrink_image(raw_image, 768, force=True)
-                variants.insert(i, ("generations-json-ref-768",
-                                    _gen_ref(small, prompt[:500].rstrip())))
+                factory = _edits_json if name == "edits-json" else _gen_ref
+                variants.insert(i, (name + "-768",
+                                    factory(small,
+                                            prompt[:500].rstrip())))
                 continue
             if status not in (400, 404, 405, 422, 501):
                 break  # auth/rate/server: variant retry won't help
@@ -2990,7 +3093,12 @@ def generate_image_reply(chat_id, user_id, hist_key, prompt, raw_image=None):
         last_err = detail
         failures.append(detail)
         if (_retry == 0 and _is_content_filter(detail)
+                and "sensitive" not in detail.lower()
                 and image_auto_enhance_on() and not _enhance_tried):
+            # Prompt-filter block: expand + retry once. A "sensitive
+            # image" block is about the photo itself — expanding the
+            # prompt cannot help, so it goes straight to the friendly
+            # filter message below with no owner alert.
             eff_prompt = _enhanced_eff_prompt()
             continue  # retry same model once with expanded prompt
         break
@@ -4001,6 +4109,16 @@ def handle_callback(cb):
             send_image_sysprompt(chat_id, message_id=mid)
         elif action == "imgsysenhance":
             set_cfg("image_auto_enhance", not image_auto_enhance_on())
+            send_image_sysprompt(chat_id, message_id=mid)
+        elif action == "imgsize":
+            if arg in {k for k, _l, _s in IMAGE_SIZES}:
+                set_cfg("image_size", arg)
+            send_image_sysprompt(chat_id, message_id=mid)
+        elif action == "imgwatermark":
+            set_cfg("image_watermark", not image_watermark_on())
+            send_image_sysprompt(chat_id, message_id=mid)
+        elif action == "imgextend":
+            set_cfg("image_prompt_extend", not image_prompt_extend_on())
             send_image_sysprompt(chat_id, message_id=mid)
         elif action == "stats":
             edit_or_send(chat_id, stats_text(),
@@ -5115,7 +5233,7 @@ def health_server():
     from http.server import BaseHTTPRequestHandler, HTTPServer
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
-            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-imgfix2")
+            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-imgsettings")
         def log_message(self, *a): pass
     HTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), H).serve_forever()
 
