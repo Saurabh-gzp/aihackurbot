@@ -93,12 +93,35 @@ def user_lang(user_id):
     _lang_cache[user_id] = (lang, time.time())
     return lang
 
+def _mask_long(m):
+    """Mask a 32+ char token only if it actually looks like a key:
+    mixed upper+lower+digit, or long hex. Plain lowercase snake_case /
+    hyphenated identifiers (model names, error codes) stay readable."""
+    s = m.group(0)
+    if re.fullmatch(r"[0-9a-fA-F]{32,}", s):
+        return "***"
+    if (any(c.isupper() for c in s) and any(c.islower() for c in s)
+            and any(c.isdigit() for c in s)):
+        return "***"
+    return s
+
 def scrub(text):
-    """Remove anything token/key-like before logging or alerting owner."""
+    """Remove actual keys/tokens before logging or alerting owner,
+    but keep error text readable."""
     t = str(text)
-    t = re.sub(r"(sk-|ghp_|rnd_|mp__|fm_live_|fk_|Bearer\s+)[A-Za-z0-9_\-\.]{8,}", r"\1***", t)
-    t = re.sub(r"\b[A-Za-z0-9_\-]{32,}\b", "***", t)
-    t = t.replace(BOT_TOKEN, "***")
+    if BOT_TOKEN:
+        t = t.replace(BOT_TOKEN, "***")
+    # Telegram bot-token shape anywhere (e.g. inside request URLs)
+    t = re.sub(r"\b\d{6,}:[A-Za-z0-9_\-]{30,}\b", "***", t)
+    # Known key prefixes
+    t = re.sub(r"(sk[-_]|ghp_|gho_|github_pat_|rnd_|mp__|fm_live_|fk_|hf_|gsk_|"
+               r"pplx-|xai-|AIza|AKIA|glpat-|Bearer\s+)[A-Za-z0-9_\-\.]{8,}",
+               r"\1***", t)
+    # key=value / "api_key": "value" style assignments
+    t = re.sub(r"((?:api[_-]?key|access[_-]?token|auth|password|secret)"
+               r"[\"']?\s*[:=]\s*[\"']?)[^\s\"',}]{8,}", r"\1***", t, flags=re.I)
+    # Generic long tokens: only mask key-looking ones (see _mask_long)
+    t = re.sub(r"\b[A-Za-z0-9_\-]{32,}\b", _mask_long, t)
     return t[:600]
 
 _alert_lock = threading.Lock()
@@ -3248,7 +3271,7 @@ def health_server():
     from http.server import BaseHTTPRequestHandler, HTTPServer
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
-            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-nospeak")
+            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-fixsettings")
         def log_message(self, *a): pass
     HTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), H).serve_forever()
 
@@ -3295,7 +3318,9 @@ def main():
         {"command": "help", "description": "Help & features"},
     ])
     tg("setChatMenuButton", menu_button={"type": "commands"})
-    print("setMySettings:", tg("setMySettings", supports_inline_queries=True, inline_query_placeholder="Ask AI anything...", supports_guest_queries=True))
+    # NOTE: Bot API has no setMySettings method. Inline mode, inline
+    # placeholder and guest mode are BotFather toggles (/setinline,
+    # /setinlinefeedback etc.), not settable via API - do not re-add.
     print("Bot started")
     try:  # once per boot; owner_alert itself never raises
         ist = datetime.now(timezone(timedelta(hours=5, minutes=30)))
