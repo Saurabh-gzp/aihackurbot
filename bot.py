@@ -20,9 +20,29 @@ MEDIA_RETENTION_SECS = 3600       # user media/file history purged after 1h
 user_apis = db["user_apis"]  # per-user BYOK APIs {user_id,name,base_url,api_key,model,caps,enabled}  # groups/channels owner added bot to
 DEFAULT_SYSTEM = "You are a helpful AI assistant. Be direct and useful."
 
-SESSION = requests.Session()  # pooled connections: TG drafts + providers reuse TLS
-_adapter = requests.adapters.HTTPAdapter(pool_connections=20, pool_maxsize=50)
-SESSION.mount("https://", _adapter); SESSION.mount("http://", _adapter)
+def _make_session():
+    s = requests.Session()  # pooled connections: TG drafts + providers reuse TLS
+    adapter = requests.adapters.HTTPAdapter(pool_connections=20, pool_maxsize=50)
+    s.mount("https://", adapter); s.mount("http://", adapter)
+    return s
+
+SESSION = _make_session()
+_session_lock = threading.Lock()
+
+def _recreate_session(reason=""):
+    """Replace the pooled SESSION after repeated disconnects: a pooled
+    connection the remote end has dropped can keep failing from the pool,
+    a fresh session forces new TLS connections. Other threads look SESSION
+    up at call time, so they pick the new one up automatically."""
+    global SESSION
+    with _session_lock:
+        old, SESSION = SESSION, _make_session()
+    try:
+        old.close()
+    except Exception:
+        pass
+    print("SESSION recreated", reason)
+    return SESSION
 
 _cfg_cache = {}  # key -> (value, ts); config read on every message, cache 30s
 _MISSING = object()
@@ -5653,7 +5673,7 @@ def health_server():
     from http.server import BaseHTTPRequestHandler, HTTPServer
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
-            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-imgchoose")
+            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-pollfix")
         def log_message(self, *a): pass
     HTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), H).serve_forever()
 
@@ -5672,6 +5692,76 @@ def safe_run(fn, arg, where):
                 send(chat_id, "⚠️ Something went wrong, please try again.")
         except Exception:
             pass  # even the apology failing must not crash anything
+
+# ---------- polling-loop transient disconnect handling ----------
+# Telegram / the network routinely drops the long-poll connection
+# ("Connection aborted / RemoteDisconnected", read timeouts, chunked
+# encoding errors). Those are NOT owner-alert material: log only, back
+# off exponentially, recreate SESSION if they repeat, and alert the
+# owner only if polling has been failing continuously for >5 minutes
+# (then at most once per 30 min while it stays down).
+_POLL_TRANSIENT_TYPES = (
+    requests.exceptions.ConnectionError,       # incl. ConnectTimeout, SSLError
+    requests.exceptions.ReadTimeout,
+    requests.exceptions.Timeout,
+    requests.exceptions.ChunkedEncodingError,
+    requests.exceptions.JSONDecodeError,      # non-JSON error page from TG edge
+)
+_POLL_TRANSIENT_NAMES = {
+    "RemoteDisconnected", "ConnectionResetError", "BrokenPipeError",
+    "ProtocolError", "NewConnectionError", "MaxRetryError",
+    "ConnectTimeoutError", "ReadTimeoutError",
+}
+
+def _is_poll_transient(e):
+    if isinstance(e, _POLL_TRANSIENT_TYPES):
+        return True
+    # urllib3 errors often arrive wrapped as cause/context/args of a
+    # generic exception; walk the chain (bounded, cycle-safe).
+    seen, stack = set(), [e]
+    while stack and len(seen) < 20:
+        cur = stack.pop()
+        if id(cur) in seen or not isinstance(cur, BaseException):
+            continue
+        seen.add(id(cur))
+        if type(cur).__name__ in _POLL_TRANSIENT_NAMES:
+            return True
+        stack.extend(a for a in (cur.__cause__, cur.__context__)
+                     if isinstance(a, BaseException))
+        stack.extend(a for a in cur.args if isinstance(a, BaseException))
+    text = str(e)
+    return "RemoteDisconnected" in text or "Connection aborted" in text
+
+def _poll_backoff(consecutive):
+    """1, 2, 4, 8, 16, then capped at 30s."""
+    return min(30, 2 ** max(0, consecutive - 1))
+
+def _poll_transient_failure(state, now):
+    """Record one transient polling failure in state {since,count,
+    last_alert}; returns (elapsed_secs, backoff_secs, recreate_session,
+    alert_owner). Alert only after >5 min continuous failure, then
+    throttled to once per 30 min."""
+    if state.get("since") is None:
+        state.update(since=now, count=0, last_alert=None)
+    state["count"] += 1
+    elapsed = now - state["since"]
+    alert = (elapsed > 300
+             and (state["last_alert"] is None
+                  or now - state["last_alert"] >= 1800))
+    if alert:
+        state["last_alert"] = now
+    return (elapsed, _poll_backoff(state["count"]),
+            state["count"] % 3 == 0, alert)
+
+def _poll_success(state):
+    """Reset failure tracking after a good poll; returns
+    (failures, down_secs) of the outage that just ended, or (0, 0)."""
+    if not state.get("count"):
+        state.update(since=None, count=0, last_alert=None)
+        return 0, 0
+    failures, since = state["count"], state["since"]
+    state.update(since=None, count=0, last_alert=None)
+    return failures, time.time() - since
 
 def main():
     for coll, keys, uniq in ((history, [("user_id", 1), ("ts", 1)], False),
@@ -5718,12 +5808,27 @@ def main():
     except Exception as e:
         print("startup alert failed:", scrub(e))
     offset = None
+    poll_state = {"since": None, "count": 0, "last_alert": None}
     while True:
         try:
-            r = SESSION.get(f"{TG}/getUpdates",
+            resp = SESSION.get(f"{TG}/getUpdates",
                              params={"timeout": 50, "offset": offset,
                                      "allowed_updates": '["message","callback_query","my_chat_member","inline_query","guest_message","stopped_message_generation"]'},
-                             timeout=60).json()
+                             timeout=60)
+            if resp.status_code == 429 or resp.status_code >= 500:
+                # TG edge overloaded/down: same transient handling as a
+                # dropped connection, not an owner alert.
+                raise requests.exceptions.ConnectionError(
+                    f"Telegram getUpdates HTTP {resp.status_code}")
+            r = resp.json()
+            if not r.get("ok"):
+                raise RuntimeError(
+                    f"getUpdates not ok: {r.get('error_code')} "
+                    f"{r.get('description')}")
+            failures, down_secs = _poll_success(poll_state)
+            if failures:
+                print(f"Polling recovered after {failures} transient "
+                      f"failure(s), down {down_secs:.0f}s")
             for upd in r.get("result", []):
                 offset = upd["update_id"] + 1
                 if "message" in upd:
@@ -5739,9 +5844,29 @@ def main():
                 elif "callback_query" in upd:
                     threading.Thread(target=safe_run, args=(callback_entry, upd["callback_query"], "Callback handler"), daemon=True).start()
         except Exception as e:
-            print("Loop error", scrub(e))
-            owner_alert("Polling loop", e, throttle_key="loop")
-            time.sleep(5)
+            if _is_poll_transient(e):
+                # Routine TG/network disconnect: log only, no owner
+                # alert unless polling stays down >5 minutes.
+                elapsed, backoff, recreate, alert = _poll_transient_failure(
+                    poll_state, time.time())
+                print(f"Polling transient disconnect "
+                      f"#{poll_state['count']} (down {elapsed:.0f}s, "
+                      f"retry in {backoff}s):", scrub(e))
+                if recreate:
+                    _recreate_session(
+                        f"after {poll_state['count']} polling disconnects")
+                if alert:
+                    owner_alert(
+                        "Polling loop",
+                        f"Polling failing continuously for "
+                        f"{elapsed / 60:.1f} min "
+                        f"({poll_state['count']} attempts): {e}",
+                        throttle_key="loop-down", window=1800)
+                time.sleep(backoff)
+            else:
+                print("Loop error", scrub(e))
+                owner_alert("Polling loop", e, throttle_key="loop")
+                time.sleep(5)
 
 if __name__ == "__main__":
     main()
