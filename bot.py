@@ -15,6 +15,8 @@ admin_state = db["admin_state"]  # owner-only add/change API flow state
 config = db["config"]
 allowed_chats = db["allowed_chats"]
 usage = db["usage"]        # per-provider-call log for stats (TTL 30d)
+MAX_FILE_BYTES = 2 * 1024 * 1024  # owner rule: never process files >2MB
+MEDIA_RETENTION_SECS = 3600       # user media/file history purged after 1h
 user_apis = db["user_apis"]  # per-user BYOK APIs {user_id,name,base_url,api_key,model,caps,enabled}  # groups/channels owner added bot to
 DEFAULT_SYSTEM = "You are a helpful AI assistant. Be direct and useful."
 
@@ -1616,6 +1618,7 @@ def test_api(base_url, api_key, model):
             return False, str(e)[:200]
 
 def set_state(user_id, **kw):
+    kw["updated_at"] = time.time()  # lets cleanup age out stale flows
     admin_state.update_one({"_id": user_id}, {"$set": kw}, upsert=True)
 
 def get_state(user_id):
@@ -2252,7 +2255,7 @@ def count_prompt(user_id):
 STRINGS = {
  "en": {
   "welcome": "👋 **Welcome, {name}**\n\n🤖 **Uncensored AI**\nYour personal AI assistant on Telegram.\n\n💬 Chat  •  📷 Photos  •  📄 Files  •  🎙 Voice\n\nType your question below 👇",
-  "help": "❓ **Help**\n\n💬 **Chat** — type any question\n📷 **Photo/Video** — send with your question\n🎨 **Image** — pick a 🎨 model in 🤖 Model and send a prompt, or send a photo with caption `edit: make it night`\n📄 **File** — send pdf/docx/txt/code for a summary\n🎙 **Voice** — send a voice message\n🔍 **Inline** — `@aihackurbot question` in any chat\n🔌 **My AI** — Settings → add your own API\n\n⌨️ /start  /settings  /me  /export  /reset",
+  "help": "❓ **Help**\n\n💬 **Chat** — type any question\n📷 **Photo/Video** — send with your question\n🎨 **Image** — pick a 🎨 model in 🤖 Model and send a prompt, or send a photo with caption `edit: make it night`\n📄 **File** — send pdf/docx/txt/code for a summary (max 2MB)\n🎙 **Voice** — send a voice message\n🔍 **Inline** — `@aihackurbot question` in any chat\n🔌 **My AI** — Settings → add your own API\n\n⌨️ /start  /settings  /me  /export  /reset",
   "join": "🔒 Your free limit is over ({limit} prompts).\n\nTo continue the conversation, join our channel:\n📢 {channel}\n\nAfter joining, tap the ✅ I Joined button.",
   "joined_ok": "✅ Welcome! You can chat unlimited now. Send your message 👇",
   "chat_start": "💬 **Let's get started!**\n\nType your question and send it — I'll reply right away. 👇",
@@ -2262,8 +2265,8 @@ STRINGS = {
   "cleared": "🧹 History cleared",
   "empty_hist": "📭 Your history is empty.",
   "photo_fail": "⚠️ Couldn't understand the photo — the current model may not support vision.",
-  "file_type": "📄 Supported: txt, md, pdf, docx, code files (py/js/json/csv/html...), photos, videos (max 3 min / 19MB).",
-  "file_big": "📄 File is too large (max 1MB).",
+  "file_type": "📄 Supported: txt, md, pdf, docx, code files (py/js/json/csv/html...), photos, videos (max 3 min). Max file size 2MB.",
+  "file_big": "⚠️ File too large. Max 2MB allowed.",
   "member": "✅ Channel member — unlimited chat",
   "free_used": "🎁 Free prompts: {used}/{limit} used",
  },
@@ -2359,11 +2362,35 @@ def _media_gate(chat_id, user_id):
     count_prompt(user_id)
     return False
 
+class FileTooLarge(Exception):
+    """File exceeds MAX_FILE_BYTES (checked before download)."""
+
+def _too_big(media):
+    """True if Telegram metadata says this file is over the 2MB cap."""
+    return bool(media) and (media.get("file_size") or 0) > MAX_FILE_BYTES
+
+def _reject_big(chat_id):
+    return send(chat_id, "⚠️ File too large. Max 2MB allowed.")
+
+def _pick_photo_size(sizes):
+    """Largest photo size at/under 2MB, or None if every size is over.
+    Sizes without file_size metadata are treated as acceptable."""
+    ok = [p for p in (sizes or []) if not _too_big(p)]
+    if not ok:
+        return None
+    return max(ok, key=lambda p: (p.get("file_size") or 0,
+                                  p.get("width") or 0))
+
 def _tg_download(file_id, timeout=60):
     f = tg("getFile", file_id=file_id)["result"]
-    return SESSION.get(
+    if (f.get("file_size") or 0) > MAX_FILE_BYTES:
+        raise FileTooLarge(f"{f.get('file_size')} bytes > 2MB cap")
+    raw = SESSION.get(
         f"https://api.telegram.org/file/bot{BOT_TOKEN}/{f['file_path']}",
         timeout=timeout).content
+    if len(raw) > MAX_FILE_BYTES:  # metadata missing/lying: hard stop
+        raise FileTooLarge(f"{len(raw)} bytes > 2MB cap")
+    return raw
 
 def _shrink_image(raw, max_dim=1024):
     """Downscale to <=max_dim JPEG q80 when large. Returns (bytes, mime).
@@ -2435,7 +2462,7 @@ def _vision_reply(chat_id, user_id, hist_key, caption, raw_images, label):
                               detail="" if reply else "no vision reply")
                 if reply:
                     history.insert_many([
-                        {"user_id": hist_key, "role": "user",
+                        {"user_id": hist_key, "role": "user", "media": True,
                          "content": f"[{label}] {caption}", "ts": time.time()},
                         {"user_id": hist_key, "role": "assistant",
                          "content": reply, "ts": time.time()}])
@@ -2619,10 +2646,11 @@ def generate_image_reply(chat_id, user_id, hist_key, prompt, raw_image=None):
             if r.status_code == 200:
                 try:
                     history.insert_many([
-                        {"user_id": hist_key, "role": "user",
+                        {"user_id": hist_key, "role": "user", "media": True,
                          "content": f"[image {'edit' if raw_image else 'create'}] {prompt}",
                          "ts": time.time()},
                         {"user_id": hist_key, "role": "assistant",
+                         "media": True,
                          "content": "[generated image]", "ts": time.time()}])
                 except Exception:
                     pass
@@ -2700,9 +2728,8 @@ def _handle_video(chat_id, user_id, hist_key, msg, media, caption=None):
     if duration > 180:
         return send(chat_id, "🎬 Video is too long (max 3 minutes). "
                              "Send a shorter clip.")
-    if (media.get("file_size") or 0) > 19 * 1024 * 1024:
-        return send(chat_id, "🎬 Video is too large (max 19MB for bots). "
-                             "Compress it or send a shorter clip.")
+    if _too_big(media):
+        return _reject_big(chat_id)
     if _media_gate(chat_id, user_id):
         return
     tg("sendChatAction", chat_id=chat_id, action="typing")
@@ -2726,6 +2753,8 @@ def _handle_video(chat_id, user_id, hist_key, msg, media, caption=None):
             send(chat_id, tr(user_id, "photo_fail"))
         elif note:
             send(chat_id, note.strip())
+    except FileTooLarge:
+        _reject_big(chat_id)
     except Exception as e:
         owner_alert("Video handler", e)
         send(chat_id, "⚠️ Video error, please try again.")
@@ -2774,24 +2803,51 @@ def _handle_album(chat_id, user_id, msgs):
     caption = (caption or "Describe these images in detail.").strip()
     caption = re.sub(r"@aihackurbot", "", caption, flags=re.I).strip() \
         or "Describe these images in detail."
+    # 2MB cap per item, checked from metadata BEFORE download/gate:
+    # oversized items are skipped (and counted), never processed.
+    usable, skipped_big = [], 0
+    for m in msgs[:10]:
+        if m.get("photo"):
+            size = _pick_photo_size(m["photo"])
+            if size:
+                usable.append(("photo", size["file_id"], m))
+            else:
+                skipped_big += 1
+        elif m.get("document") and (m["document"].get("mime_type")
+                                    or "").startswith("image/"):
+            if _too_big(m["document"]):
+                skipped_big += 1
+            else:
+                usable.append(("doc", m["document"]["file_id"], m))
+        elif m.get("video"):
+            if _too_big(m["video"]):
+                skipped_big += 1
+            else:
+                usable.append(("video", m["video"]["file_id"], m))
+    if not usable:
+        return _reject_big(chat_id) if skipped_big else \
+            send(chat_id, "⚠️ Couldn't read this album.")
     if _media_gate(chat_id, user_id):  # one prompt for the whole album
         return
+    if skipped_big:
+        send(chat_id, f"⚠️ Skipped {skipped_big} item(s) over 2MB "
+                      f"(max 2MB per file).")
     tg("sendChatAction", chat_id=chat_id, action="typing")
     images = []
-    for m in msgs[:10]:
+    for kind, file_id, m in usable:
         try:
-            if m.get("photo"):
-                images.append(_tg_download(m["photo"][-1]["file_id"]))
-            elif m.get("document") and (m["document"].get("mime_type")
-                                        or "").startswith("image/"):
-                images.append(_tg_download(m["document"]["file_id"]))
-            elif m.get("video"):
-                raw = _tg_download(m["video"]["file_id"], timeout=120)
+            if kind == "video":
+                raw = _tg_download(file_id, timeout=120)
                 images += _video_frames(raw, m["video"].get("duration"))[:2]
+            else:
+                images.append(_tg_download(file_id))
+        except FileTooLarge:
+            skipped_big += 1
         except Exception as e:
             print("album part skip:", scrub(e))
     if not images:
-        return send(chat_id, "⚠️ Couldn't read this album.")
+        return _reject_big(chat_id) if skipped_big else \
+            send(chat_id, "⚠️ Couldn't read this album.")
     edit_prompt = parse_edit_caption(caption)
     if edit_prompt and image_model_available(user_id):
         return generate_image_reply(chat_id, user_id, hist_key, edit_prompt,
@@ -2856,11 +2912,11 @@ def handle(msg):
             if not doc.get("file_name", "").lower().endswith(".txt"):
                 send(chat_id, "❌ Send a .txt file only for the system prompt.")
                 return
+            if _too_big(doc):
+                return _reject_big(chat_id)
             try:
-                f = tg("getFile", file_id=doc["file_id"])["result"]
-                content = SESSION.get(
-                    f"https://api.telegram.org/file/bot{BOT_TOKEN}/{f['file_path']}",
-                    timeout=30).text.strip()
+                content = _tg_download(doc["file_id"],
+                                       timeout=30).decode("utf-8", "ignore").strip()
                 if len(content) < 5:
                     raise ValueError("empty file")
                 set_system_prompt(content)
@@ -2882,17 +2938,22 @@ def handle(msg):
                                  "e.g. edit: make it night")
         if img_mode and not image_model_available(user_id):
             img_mode = False  # no image model: fall back to vision answer
+        size = _pick_photo_size(msg["photo"])
+        if not size:  # every size over 2MB: reject, no prompt counted
+            return _reject_big(chat_id)
         if _media_gate(chat_id, user_id):
             return
         tg("sendChatAction", chat_id=chat_id, action="typing")
         try:
-            img = _tg_download(msg["photo"][-1]["file_id"], timeout=30)
+            img = _tg_download(size["file_id"], timeout=30)
             if img_mode:
                 generate_image_reply(chat_id, user_id, hist_key,
                                      edit_prompt or raw_caption, raw_image=img)
             elif not _vision_reply(chat_id, user_id, hist_key, caption,
                                  [img], "photo"):
                 send(chat_id, tr(user_id, "photo_fail"))
+        except FileTooLarge:
+            _reject_big(chat_id)
         except Exception as e:
             owner_alert("Photo handler", e)
             send(chat_id, "⚠️ Photo error, please try again.")
@@ -2904,13 +2965,15 @@ def handle(msg):
         return _handle_video(chat_id, user_id, hist_key, msg, media)
     if msg.get("sticker") and user_id:
         st = msg["sticker"]
+        thumb = st.get("thumbnail") or st.get("thumb")
+        src = thumb if (st.get("is_animated") or st.get("is_video")) \
+            and thumb else st
+        if _too_big(src):
+            return _reject_big(chat_id)
         if _media_gate(chat_id, user_id):
             return
         tg("sendChatAction", chat_id=chat_id, action="typing")
         try:
-            thumb = st.get("thumbnail") or st.get("thumb")
-            src = thumb if (st.get("is_animated") or st.get("is_video")) \
-                and thumb else st
             img = _tg_download(src["file_id"], timeout=30)
             emoji = st.get("emoji") or ""
             q = (f"Describe this sticker{(' (' + emoji + ')') if emoji else ''}"
@@ -2918,12 +2981,16 @@ def handle(msg):
             if not _vision_reply(chat_id, user_id, hist_key, q,
                                  [img], "sticker"):
                 send(chat_id, tr(user_id, "photo_fail"))
+        except FileTooLarge:
+            _reject_big(chat_id)
         except Exception as e:
             owner_alert("Sticker handler", e)
             send(chat_id, "⚠️ Sticker error, please try again.")
         return
     if msg.get("document") and user_id:
         doc = msg["document"]
+        if _too_big(doc):  # uniform 2MB cap, before download/gate
+            return _reject_big(chat_id)
         fname = doc.get("file_name", "").lower()
         mime = (doc.get("mime_type") or "").lower()
         caption = (msg.get("caption") or "").strip()
@@ -2946,6 +3013,8 @@ def handle(msg):
                 elif not _vision_reply(chat_id, user_id, hist_key, q,
                                      [img], "photo"):
                     send(chat_id, tr(user_id, "photo_fail"))
+            except FileTooLarge:
+                _reject_big(chat_id)
             except Exception as e:
                 owner_alert("Image document handler", e)
                 send(chat_id, "⚠️ Photo error, please try again.")
@@ -2969,8 +3038,6 @@ def handle(msg):
                     or mime.startswith("text/")
                     or mime in ("application/json", "application/xml")):
                 return send(chat_id, tr(user_id, "file_type"))
-            if doc.get("file_size", 0) > 1000000:
-                return send(chat_id, tr(user_id, "file_big"))
             if _media_gate(chat_id, user_id):
                 return
             tg("sendChatAction", chat_id=chat_id, action="typing")
@@ -3006,26 +3073,29 @@ def handle(msg):
                 reply = ai_reply(user_id, f"{q}\n\n--- FILE ---\n{content}",
                                  hist_key=hist_key, store=False)
                 history.insert_many([
-                    {"user_id": hist_key, "role": "user",
+                    {"user_id": hist_key, "role": "user", "media": True,
                      "content": f"{q} [file: {doc.get('file_name', 'file')}]",
                      "ts": time.time()},
                     {"user_id": hist_key, "role": "assistant",
                      "content": reply, "ts": time.time()}])
                 deliver_reply(chat_id, q, reply)
+            except FileTooLarge:
+                _reject_big(chat_id)
             except Exception as e:
                 owner_alert("File handler", e)
                 send(chat_id, "⚠️ File error, please try again.")
             return
     if (msg.get("voice") or msg.get("audio")) and user_id:
         media = msg.get("voice") or msg.get("audio")
+        if _too_big(media):
+            return _reject_big(chat_id)
         if (media.get("duration") or 0) > 300:
             return send(chat_id, "🎙 Voice is too long (max 5 minutes). Send a shorter one.")
         if _media_gate(chat_id, user_id):
             return
         tg("sendChatAction", chat_id=chat_id, action="typing")
         try:
-            f = tg("getFile", file_id=media["file_id"])["result"]
-            audio = SESSION.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{f['file_path']}", timeout=30).content
+            audio = _tg_download(media["file_id"], timeout=30)
             transcript = None
             audio_attempts = ordered_apis("audio", user_id)
             for api in audio_attempts:
@@ -3058,6 +3128,8 @@ def handle(msg):
                 if audio_attempts:
                     _flush_provider_failures(audio_attempts[0].get("_req_id"))
                 send(chat_id, "⚠️ Could not understand the voice — the admin needs to add an audio/Whisper model and set it as the ⭐ Audio default.")
+        except FileTooLarge:
+            _reject_big(chat_id)
         except Exception as e:
             owner_alert("Voice handler", e)
             send(chat_id, "⚠️ Voice error, please try again.")
@@ -4600,11 +4672,80 @@ def handle_inline(q):
         "description": reply[:100],
         "input_message_content": {"message_text": md_to_html(reply[:3900]), "parse_mode": "HTML"}}])
 
+# ---------- 1-hour user media/file auto-delete ----------
+# Owner rule: user photos/files/media must not stay in MongoDB >1 hour.
+# What this deletes (older than MEDIA_RETENTION_SECS):
+#   * history entries flagged media=True (photo/video/album/sticker/
+#     image-create/edit/file uploads) + legacy media placeholders
+#     ([photo]/[video]/[album]/[sticker]/[image...]/[file: ...]/
+#     [generated image]) from before the flag existed
+#   * any media payload fields (file_id/media_url/data/base64) or
+#     base64 data-URL content that ever landed in history (defensive:
+#     current code stores only text placeholders, never file bytes)
+#   * users.last_prompt once the user has been idle >1h
+#   * non-owner admin_state flow docs idle >1h (may hold a BYOK key
+#     mid-entry; saved BYOK in user_apis is NOT touched)
+# What stays: text chat history, user accounts/settings/language/
+# prompt counts/bans, user_apis (BYOK), apis, config/system prompt,
+# allowed_chats, usage stats (own 30d TTL), and ALL owner data
+# (broadcast drafts/scheduled/history, owner state). No TTL index on
+# history.ts: that would delete text history too, which owner did
+# not ask for - the thread below is the precise mechanism.
+_MEDIA_PLACEHOLDER = re.compile(
+    r"^\[(photo|video|album|sticker|image|generated image)\b"
+    r"|\[file: [^\]]*\]\s*$")
+_MEDIA_FIELDS = ("file_id", "media_url", "data", "base64", "file_path")
+
+def media_cleanup_once(now=None):
+    """One purge pass. Returns counts dict (for logs/tests)."""
+    cutoff = (now or time.time()) - MEDIA_RETENTION_SECS
+    counts = {}
+    # flagged + legacy-placeholder media/file history entries
+    counts["history_media"] = history.delete_many({
+        "ts": {"$lt": cutoff},
+        "$or": [{"media": True},
+                {"content": {"$regex": _MEDIA_PLACEHOLDER.pattern}}],
+    }).deleted_count
+    # defensive: strip media payload fields from remaining old docs
+    counts["history_fields"] = history.update_many(
+        {"ts": {"$lt": cutoff},
+         "$or": [{f: {"$exists": True}} for f in _MEDIA_FIELDS]},
+        {"$unset": {f: "" for f in _MEDIA_FIELDS}}).modified_count
+    # defensive: base64 data-URL content in old docs -> placeholder
+    n = 0
+    for doc in history.find(
+            {"ts": {"$lt": cutoff},
+             "content": {"$regex": "data:[^;,]+;base64,"}},
+            {"_id": 1}).limit(500):
+        history.update_one({"_id": doc["_id"]},
+            {"$set": {"content": "[media deleted after 1 hour]"}})
+        n += 1
+    counts["history_base64"] = n
+    # idle users: forget last prompt text (account/settings stay)
+    counts["last_prompt"] = users.update_many(
+        {"last_seen": {"$lt": cutoff}, "last_prompt": {"$exists": True}},
+        {"$unset": {"last_prompt": ""}}).modified_count
+    # stale non-owner flow state; owner state (broadcast drafts) kept
+    counts["flow_state"] = admin_state.delete_many(
+        {"_id": {"$ne": ADMIN_ID},
+         "updated_at": {"$lt": cutoff}}).deleted_count
+    return counts
+
+def media_cleanup_loop():
+    while True:
+        try:
+            counts = media_cleanup_once()
+            if any(counts.values()):
+                print("media cleanup:", counts)
+        except Exception as e:
+            print("media cleanup error:", scrub(e))
+        time.sleep(600)  # every 10 minutes
+
 def health_server():
     from http.server import BaseHTTPRequestHandler, HTTPServer
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
-            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-purpose")
+            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-2mb")
         def log_message(self, *a): pass
     HTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), H).serve_forever()
 
@@ -4631,7 +4772,8 @@ def main():
                              (user_apis, [("user_id", 1), ("name", 1)], True),
                              (allowed_chats, [("chat_id", 1)], True),
                              (usage, [("ts", 1)], False),
-                             (broadcasts, [("status", 1), ("run_at", 1)], False)):
+                             (broadcasts, [("status", 1), ("run_at", 1)], False),
+                             (history, [("ts", 1)], False)):
         try:
             coll.create_index(keys, unique=uniq)
         except Exception as e:
@@ -4643,6 +4785,7 @@ def main():
         print("usage TTL index skip", scrub(e))
     threading.Thread(target=health_server, daemon=True).start()
     threading.Thread(target=bc_scheduler, daemon=True).start()
+    threading.Thread(target=media_cleanup_loop, daemon=True).start()
     tg("setMyCommands", commands=[
         {"command": "start", "description": "Start / main menu"},
         {"command": "settings", "description": "Language settings"},
