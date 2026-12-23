@@ -2,3 +2,5 @@ requests
 pymongo
 dnspython
 pypdf
+Pillow
+imageio-ffmpeg

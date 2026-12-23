@@ -602,7 +602,9 @@ def _gen_release(user_id, token):
 
 _GEN_CMDS = ("/imagine", "/speak")
 def _is_generation_msg(msg, text):
-    if msg.get("photo") or msg.get("document") or msg.get("voice") or msg.get("audio"):
+    if (msg.get("photo") or msg.get("document") or msg.get("voice")
+            or msg.get("audio") or msg.get("video") or msg.get("animation")
+            or msg.get("video_note") or msg.get("sticker")):
         return True
     if not text:
         return False
@@ -620,14 +622,21 @@ def message_entry(msg):
         # don't count group chatter the bot would ignore anyway
         text0 = (msg.get("text") or msg.get("caption") or "")
         replied = (msg.get("reply_to_message") or {}).get("from", {})
-        if "@aihackurbot" not in text0.lower() and not replied.get("is_bot"):
-            return handle(msg)
+        if ("@aihackurbot" not in text0.lower() and not replied.get("is_bot")
+                and msg.get("media_group_id") not in _ALBUMS):
+            return handle(msg)  # album parts after the captioned one pass
     if text.split()[:1] and text.split()[0].lower().split("@")[0] == "/stop":
         return handle(msg)  # /stop always allowed, even in cooldown
     allowed, wait, level = spam_check(user_id, "msg")
     if not allowed:
         if level:  # warn once at trigger; silent during cooldown
             _spam_warn(chat_id, user_id, wait, level)
+        return
+    if msg.get("media_group_id") and (msg.get("photo") or msg.get("video")
+                                      or msg.get("document")):
+        # Album: collect all parts, answer ONCE (no gen slot held while
+        # waiting, else part 3+ would hit the 2-concurrent limit).
+        _album_add(msg)
         return
     token = None
     if _is_generation_msg(msg, text):
@@ -1914,7 +1923,7 @@ def count_prompt(user_id):
 STRINGS = {
  "en": {
   "welcome": "👋 **Welcome, {name}**\n\n🤖 **Uncensored AI**\nYour personal AI assistant on Telegram.\n\n💬 Chat  •  📷 Photos  •  📄 Files  •  🎙 Voice\n\nType your question below 👇",
-  "help": "❓ **Help**\n\n💬 **Chat** — type any question\n📷 **Photo** — send a photo with your question\n📄 **File** — send .txt/.md for a summary\n🎙 **Voice** — send a voice message\n🔍 **Inline** — `@aihackurbot question` in any chat\n🔌 **My AI** — Settings → add your own API\n\n⌨️ /start  /settings  /me  /export  /reset\n🎨 /imagine prompt   🔊 /speak text",
+  "help": "❓ **Help**\n\n💬 **Chat** — type any question\n📷 **Photo/Video** — send with your question\n📄 **File** — send pdf/docx/txt/code for a summary\n🎙 **Voice** — send a voice message\n🔍 **Inline** — `@aihackurbot question` in any chat\n🔌 **My AI** — Settings → add your own API\n\n⌨️ /start  /settings  /me  /export  /reset\n🎨 /imagine prompt   🔊 /speak text",
   "join": "🔒 Your free limit is over ({limit} prompts).\n\nTo continue the conversation, join our channel:\n📢 {channel}\n\nAfter joining, tap the ✅ I Joined button.",
   "joined_ok": "✅ Welcome! You can chat unlimited now. Send your message 👇",
   "chat_start": "💬 **Let's get started!**\n\nType your question and send it — I'll reply right away. 👇",
@@ -1924,7 +1933,7 @@ STRINGS = {
   "cleared": "🧹 History cleared",
   "empty_hist": "📭 Your history is empty.",
   "photo_fail": "⚠️ Couldn't understand the photo — the current model may not support vision.",
-  "file_type": "📄 Supported files: txt, md, pdf, code files (py/js/json/csv/html...).",
+  "file_type": "📄 Supported: txt, md, pdf, docx, code files (py/js/json/csv/html...), photos, videos (max 3 min / 19MB).",
   "file_big": "📄 File is too large (max 1MB).",
   "member": "✅ Channel member — unlimited chat",
   "free_used": "🎁 Free prompts: {used}/{limit} used",
@@ -2039,6 +2048,275 @@ def maybe_voice_reply(chat_id, user_id, reply):
     except Exception as e:
         print("voice reply skip:", scrub(e))
 
+# ---------- Media handling: photo / album / video / sticker / files ----------
+def _media_gate(chat_id, user_id):
+    """Ban/maintenance/free-limit gate shared by all media paths.
+    Returns True if blocked (message already sent). Counts 1 prompt."""
+    if user_id == ADMIN_ID:
+        return False
+    u = users.find_one({"user_id": user_id}) or {}
+    if u.get("banned"):
+        send(chat_id, tr(user_id, "banned")); return True
+    if cfg("maintenance", False):
+        send(chat_id, tr(user_id, "maintenance")); return True
+    if u.get("prompt_count", 0) >= free_limit() and not unlimited(user_id):
+        send_join(chat_id, user_id); return True
+    count_prompt(user_id)
+    return False
+
+def _tg_download(file_id, timeout=60):
+    f = tg("getFile", file_id=file_id)["result"]
+    return SESSION.get(
+        f"https://api.telegram.org/file/bot{BOT_TOKEN}/{f['file_path']}",
+        timeout=timeout).content
+
+def _shrink_image(raw, max_dim=1024):
+    """Downscale to <=max_dim JPEG q80 when large. Returns (bytes, mime).
+    No Pillow / unreadable image -> original bytes, jpeg mime guess."""
+    try:
+        import io
+        from PIL import Image
+        im = Image.open(io.BytesIO(raw))
+        if max(im.size) <= max_dim and len(raw) <= 500_000:
+            mime = "image/png" if im.format == "PNG" else "image/jpeg"
+            return raw, mime
+        if im.mode in ("RGBA", "LA", "P"):
+            im = im.convert("RGBA")
+            bg = Image.new("RGB", im.size, (255, 255, 255))
+            bg.paste(im, mask=im.split()[-1]); im = bg
+        else:
+            im = im.convert("RGB")
+        im.thumbnail((max_dim, max_dim))
+        buf = io.BytesIO(); im.save(buf, "JPEG", quality=80)
+        return buf.getvalue(), "image/jpeg"
+    except Exception:
+        return raw, "image/jpeg"
+
+def _image_parts(raw_images, max_dim=1024):
+    import base64
+    parts = []
+    for raw in raw_images[:10]:
+        data, mime = _shrink_image(raw, max_dim)
+        parts.append({"type": "image_url", "image_url": {
+            "url": f"data:{mime};base64,{base64.b64encode(data).decode()}"}})
+    return parts
+
+def _vision_reply(chat_id, user_id, hist_key, caption, raw_images, label):
+    """Send images+caption to vision models (provider/model fallback via
+    ordered_apis). Empty reply -> retry SAME model once with 512px images.
+    Returns reply text or None. Saves history + delivers formatted reply
+    with Copy button on success."""
+    recent = list(history.find({"user_id": hist_key},
+        {"_id": 0, "role": 1, "content": 1}).sort("ts", -1).limit(4))[::-1]
+    base_msgs = [{"role": "system", "content": system_prompt(user_lang(user_id))}]
+    base_msgs += [{"role": h["role"], "content": h["content"]} for h in recent]
+    for api in ordered_apis("vision", user_id):
+        for max_dim in (1024, 512):  # 2nd pass only on empty reply
+            t0 = time.time()
+            try:
+                msgs = base_msgs + [{"role": "user", "content":
+                    [{"type": "text", "text": caption}]
+                    + _image_parts(raw_images, max_dim)}]
+                r = SESSION.post(api["base_url"].rstrip("/") + "/chat/completions",
+                    headers={"Authorization": f"Bearer {api['api_key']}"},
+                    json={"model": api["model"], "messages": msgs}, timeout=120)
+                try:
+                    data = r.json()
+                except Exception:
+                    data = {}
+                reply = clean_reply(extract_delta(data)[0]) \
+                    if r.status_code == 200 else ""
+                if not reply and r.status_code == 200 and max_dim == 1024:
+                    continue  # smaller-image retry, don't record yet
+                record_result(api, bool(reply), r.status_code,
+                              (time.time() - t0) * 1000,
+                              tokens=_usage_tokens(data), user_id=user_id,
+                              kind="vision",
+                              detail="" if reply else "no vision reply")
+                if reply:
+                    history.insert_many([
+                        {"user_id": hist_key, "role": "user",
+                         "content": f"[{label}] {caption}", "ts": time.time()},
+                        {"user_id": hist_key, "role": "assistant",
+                         "content": reply, "ts": time.time()}])
+                    markup = {"inline_keyboard": [[
+                        {"text": "📋 Copy", "style": "success",
+                         "copy_text": {"text": reply[:256]}}]]}
+                    deliver_reply(chat_id, caption, reply, reply_markup=markup)
+                    return reply
+                break  # non-200 or still empty: next model/provider
+            except Exception as e:
+                record_result(api, False, 0, (time.time() - t0) * 1000,
+                              user_id=user_id, kind="vision", detail=scrub(e))
+                break
+    return None
+
+def _ffmpeg_exe():
+    import shutil
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    try:  # Render image has no ffmpeg; imageio-ffmpeg ships a static one
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+def _video_frames(raw, duration, count=4):
+    """Extract up to `count` evenly spaced JPEG frames via ffmpeg.
+    Returns list of bytes (empty if ffmpeg missing/fails). Temp cleaned."""
+    exe = _ffmpeg_exe()
+    if not exe or not raw:
+        return []
+    import subprocess, tempfile, os as _os
+    frames = []
+    with tempfile.TemporaryDirectory() as td:
+        src = _os.path.join(td, "in.mp4")
+        with open(src, "wb") as fh:
+            fh.write(raw)
+        dur = duration or 0
+        if dur <= 0:  # probe duration from ffmpeg stderr
+            pr = subprocess.run([exe, "-i", src], capture_output=True,
+                                text=True, timeout=30)
+            m = re.search(r"Duration: (\d+):(\d+):([\d.]+)", pr.stderr or "")
+            if m:
+                dur = int(m.group(1)) * 3600 + int(m.group(2)) * 60 \
+                    + float(m.group(3))
+        n = count if dur > 8 else (2 if dur > 3 else 1)
+        stamps = [dur * (i + 0.5) / n for i in range(n)] if dur else [0]
+        for i, ts in enumerate(stamps):
+            out = _os.path.join(td, f"f{i}.jpg")
+            try:
+                subprocess.run([exe, "-y", "-ss", f"{ts:.2f}", "-i", src,
+                                "-frames:v", "1", "-q:v", "4", out],
+                               capture_output=True, timeout=60)
+                if _os.path.exists(out) and _os.path.getsize(out) > 1000:
+                    with open(out, "rb") as fh:
+                        frames.append(fh.read())
+            except Exception:
+                continue
+    return frames
+
+def _handle_video(chat_id, user_id, hist_key, msg, media, caption=None):
+    """video / animation / video_note / video document."""
+    caption = (caption or msg.get("caption")
+               or "What is happening in this video? Describe it in detail."
+               ).strip()
+    duration = media.get("duration") or 0
+    if duration > 180:
+        return send(chat_id, "🎬 Video is too long (max 3 minutes). "
+                             "Send a shorter clip.")
+    if (media.get("file_size") or 0) > 19 * 1024 * 1024:
+        return send(chat_id, "🎬 Video is too large (max 19MB for bots). "
+                             "Compress it or send a shorter clip.")
+    if _media_gate(chat_id, user_id):
+        return
+    tg("sendChatAction", chat_id=chat_id, action="typing")
+    try:
+        raw = _tg_download(media["file_id"], timeout=120)
+        frames = _video_frames(raw, duration)
+        note = ""
+        if not frames:  # ffmpeg missing/failed: thumbnail fallback
+            thumb = media.get("thumbnail") or media.get("thumb")
+            if thumb:
+                frames = [_tg_download(thumb["file_id"])]
+                note = ("\n\n(Note: I could only analyze the video "
+                        "thumbnail, not the full video.)")
+            else:
+                return send(chat_id, "⚠️ Couldn't read frames from this "
+                                     "video. Try sending it as a photo "
+                                     "or a shorter clip.")
+        q = caption + (f"\n\n(These are {len(frames)} frames from the "
+                       f"video, in order.)" if len(frames) > 1 else "")
+        if not _vision_reply(chat_id, user_id, hist_key, q, frames, "video"):
+            send(chat_id, tr(user_id, "photo_fail"))
+        elif note:
+            send(chat_id, note.strip())
+    except Exception as e:
+        owner_alert("Video handler", e)
+        send(chat_id, "⚠️ Video error, please try again.")
+
+_ALBUMS = {}  # media_group_id -> {"msgs": [...], "timer": Timer}
+_ALBUM_LOCK = threading.Lock()
+def _album_add(msg):
+    gid = msg["media_group_id"]
+    with _ALBUM_LOCK:
+        entry = _ALBUMS.setdefault(gid, {"msgs": [], "timer": None})
+        entry["msgs"].append(msg)
+        if entry["timer"]:
+            entry["timer"].cancel()
+        entry["timer"] = threading.Timer(2.0, _album_flush, args=(gid,))
+        entry["timer"].daemon = True
+        entry["timer"].start()
+
+def _album_flush(gid):
+    with _ALBUM_LOCK:
+        entry = _ALBUMS.pop(gid, None)
+    if not entry:
+        return
+    msgs = sorted(entry["msgs"], key=lambda m: m.get("message_id", 0))
+    first = msgs[0]
+    user_id = (first.get("from") or {}).get("id")
+    chat_id = (first.get("chat") or {}).get("id")
+    token = _gen_acquire(user_id)
+    if token is None:
+        return send(chat_id, "⏳ Wait for the current reply to finish, "
+                             "or send /stop.")
+    try:
+        _handle_album(chat_id, user_id, msgs)
+    except Exception as e:
+        owner_alert("Album handler", e)
+        send(chat_id, "⚠️ Album error, please try again.")
+    finally:
+        _gen_release(user_id, token)
+
+def _handle_album(chat_id, user_id, msgs):
+    first = msgs[0]
+    is_group = first["chat"].get("type") in ("group", "supergroup", "channel")
+    if is_group and not allowed_chats.find_one({"chat_id": chat_id}):
+        return
+    hist_key = f"g{chat_id}:{user_id}" if is_group else user_id
+    caption = next((m.get("caption") for m in msgs if m.get("caption")), None)
+    caption = (caption or "Describe these images in detail.").strip()
+    caption = re.sub(r"@aihackurbot", "", caption, flags=re.I).strip() \
+        or "Describe these images in detail."
+    if _media_gate(chat_id, user_id):  # one prompt for the whole album
+        return
+    tg("sendChatAction", chat_id=chat_id, action="typing")
+    images = []
+    for m in msgs[:10]:
+        try:
+            if m.get("photo"):
+                images.append(_tg_download(m["photo"][-1]["file_id"]))
+            elif m.get("document") and (m["document"].get("mime_type")
+                                        or "").startswith("image/"):
+                images.append(_tg_download(m["document"]["file_id"]))
+            elif m.get("video"):
+                raw = _tg_download(m["video"]["file_id"], timeout=120)
+                images += _video_frames(raw, m["video"].get("duration"))[:2]
+        except Exception as e:
+            print("album part skip:", scrub(e))
+    if not images:
+        return send(chat_id, "⚠️ Couldn't read this album.")
+    if not _vision_reply(chat_id, user_id, hist_key, caption, images, "album"):
+        send(chat_id, tr(user_id, "photo_fail"))
+
+def _docx_text(raw):
+    """Extract .docx text with stdlib zip+xml (no extra dependency)."""
+    import io, zipfile
+    import xml.etree.ElementTree as ET
+    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+        xml = z.read("word/document.xml")
+    root = ET.fromstring(xml)
+    ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    paras = []
+    for p in root.iter(ns + "p"):
+        text = "".join(t.text or "" for t in p.iter(ns + "t"))
+        if text.strip():
+            paras.append(text)
+    return "\n".join(paras)
+
+
 def handle(msg):
     chat_id = msg["chat"]["id"]
     if msg["chat"].get("type") in ("group", "supergroup", "channel"):
@@ -2082,122 +2360,137 @@ def handle(msg):
                 send(chat_id, f"❌ Could not read the file: {str(e)[:200]}")
             return
     if msg.get("photo") and user_id:
-        caption = (msg.get("caption") or "What is in this photo? Describe it in detail.").strip()
-        if user_id != ADMIN_ID:
-            u = users.find_one({"user_id": user_id}) or {}
-            if u.get("banned"):
-                return send(chat_id, tr(user_id, "banned"))
-            if cfg("maintenance", False):
-                return send(chat_id, tr(user_id, "maintenance"))
-            if u.get("prompt_count", 0) >= free_limit() and not unlimited(user_id):
-                return send_join(chat_id, user_id)
-            count_prompt(user_id)
+        caption = (msg.get("caption")
+                   or "What is in this photo? Describe it in detail.").strip()
+        if _media_gate(chat_id, user_id):
+            return
         tg("sendChatAction", chat_id=chat_id, action="typing")
         try:
-            f = tg("getFile", file_id=msg["photo"][-1]["file_id"])["result"]
-            img = SESSION.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{f['file_path']}", timeout=30).content
-            import base64
-            b64 = base64.b64encode(img).decode()
-            recent = list(history.find({"user_id": hist_key},
-                {"_id": 0, "role": 1, "content": 1}).sort("ts", -1).limit(4))[::-1]
-            msgs = [{"role": "system", "content": system_prompt(user_lang(user_id))}]
-            msgs += [{"role": h["role"], "content": h["content"]} for h in recent]
-            msgs.append({"role": "user", "content": [
-                        {"type": "text", "text": caption},
-                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}]})
-            done = False
-            for api in ordered_apis("vision", user_id):
-                t0 = time.time()
-                try:
-                    r = SESSION.post(api["base_url"].rstrip("/") + "/chat/completions",
-                        headers={"Authorization": f"Bearer {api['api_key']}"},
-                        json={"model": api["model"], "messages": msgs}, timeout=120)
-                    data = r.json()
-                    reply = clean_reply(extract_delta(data)[0])
-                    record_result(api, bool(reply) and r.status_code == 200,
-                                  r.status_code, (time.time()-t0)*1000,
-                                  tokens=_usage_tokens(data), user_id=user_id,
-                                  kind="vision", detail="no vision reply" if not reply else "")
-                    if reply:
-                        history.insert_many([
-                            {"user_id": hist_key, "role": "user",
-                             "content": f"[photo] {caption}", "ts": time.time()},
-                            {"user_id": hist_key, "role": "assistant",
-                             "content": reply, "ts": time.time()}])
-                        send(chat_id, reply); done = True; break
-                except Exception as e:
-                    record_result(api, False, 0, (time.time()-t0)*1000,
-                                  user_id=user_id, kind="vision", detail=scrub(e))
-                    continue
-            if not done:
+            img = _tg_download(msg["photo"][-1]["file_id"], timeout=30)
+            if not _vision_reply(chat_id, user_id, hist_key, caption,
+                                 [img], "photo"):
                 send(chat_id, tr(user_id, "photo_fail"))
         except Exception as e:
             owner_alert("Photo handler", e)
             send(chat_id, "⚠️ Photo error, please try again.")
         return
+    if (msg.get("video") or msg.get("animation")
+            or msg.get("video_note")) and user_id:
+        media = msg.get("video") or msg.get("animation") \
+            or msg.get("video_note")
+        return _handle_video(chat_id, user_id, hist_key, msg, media)
+    if msg.get("sticker") and user_id:
+        st = msg["sticker"]
+        if _media_gate(chat_id, user_id):
+            return
+        tg("sendChatAction", chat_id=chat_id, action="typing")
+        try:
+            thumb = st.get("thumbnail") or st.get("thumb")
+            src = thumb if (st.get("is_animated") or st.get("is_video")) \
+                and thumb else st
+            img = _tg_download(src["file_id"], timeout=30)
+            emoji = st.get("emoji") or ""
+            q = (f"Describe this sticker{(' (' + emoji + ')') if emoji else ''}"
+                 " and what it expresses.")
+            if not _vision_reply(chat_id, user_id, hist_key, q,
+                                 [img], "sticker"):
+                send(chat_id, tr(user_id, "photo_fail"))
+        except Exception as e:
+            owner_alert("Sticker handler", e)
+            send(chat_id, "⚠️ Sticker error, please try again.")
+        return
     if msg.get("document") and user_id:
         doc = msg["document"]
         fname = doc.get("file_name", "").lower()
-        TEXT_EXT = (".txt", ".md", ".py", ".js", ".ts", ".json", ".csv", ".html",
-                    ".css", ".java", ".c", ".cpp", ".log", ".xml", ".yml",
-                    ".yaml", ".sh")
-        if not fname.endswith(TEXT_EXT + (".pdf",)):
-            return send(chat_id, tr(user_id, "file_type"))
-        if doc.get("file_size", 0) > 1000000:
-            return send(chat_id, tr(user_id, "file_big"))
-        if user_id != ADMIN_ID:
-            u = users.find_one({"user_id": user_id}) or {}
-            if u.get("banned"):
-                return send(chat_id, tr(user_id, "banned"))
-            if cfg("maintenance", False):
-                return send(chat_id, tr(user_id, "maintenance"))
-            if u.get("prompt_count", 0) >= free_limit() and not unlimited(user_id):
-                return send_join(chat_id, user_id)
-            count_prompt(user_id)
-        tg("sendChatAction", chat_id=chat_id, action="typing")
-        try:
-            f = tg("getFile", file_id=doc["file_id"])["result"]
-            raw = SESSION.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{f['file_path']}", timeout=60).content
-            if fname.endswith(".pdf"):
-                try:
-                    import io
-                    from pypdf import PdfReader
-                    content = "\n".join((p.extract_text() or "")
-                                         for p in PdfReader(io.BytesIO(raw)).pages)
-                except ImportError:
-                    return send(chat_id, "⚠️ PDF support is not installed on the server yet.")
-                except Exception as e:
-                    owner_alert("PDF read", e)
-                    return send(chat_id, "⚠️ Could not read this PDF (it may be scanned/image-only).")
-                if not content.strip():
-                    return send(chat_id, "⚠️ No readable text in this PDF (scanned/image-only?).")
-            else:
-                content = raw.decode("utf-8", "ignore")
-            q = (msg.get("caption") or "Summarize this file and give the main points.").strip()
-            reply = ai_reply(user_id, f"{q}\n\n--- FILE ---\n{content}",
-                             hist_key=hist_key, store=False)
-            history.insert_many([
-                {"user_id": hist_key, "role": "user",
-                 "content": f"{q} [file: {doc.get('file_name', 'file')}]", "ts": time.time()},
-                {"user_id": hist_key, "role": "assistant", "content": reply, "ts": time.time()}])
-            send(chat_id, reply)
-        except Exception as e:
-            owner_alert("File handler", e)
-            send(chat_id, "⚠️ File error, please try again.")
-        return
+        mime = (doc.get("mime_type") or "").lower()
+        caption = (msg.get("caption") or "").strip()
+        if mime.startswith("image/") or fname.endswith(
+                (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp")):
+            if _media_gate(chat_id, user_id):
+                return
+            tg("sendChatAction", chat_id=chat_id, action="typing")
+            try:
+                img = _tg_download(doc["file_id"], timeout=60)
+                q = caption or "What is in this image? Describe it in detail."
+                if not _vision_reply(chat_id, user_id, hist_key, q,
+                                     [img], "photo"):
+                    send(chat_id, tr(user_id, "photo_fail"))
+            except Exception as e:
+                owner_alert("Image document handler", e)
+                send(chat_id, "⚠️ Photo error, please try again.")
+            return
+        if mime.startswith("video/") or fname.endswith(
+                (".mp4", ".mov", ".mkv", ".webm", ".avi")):
+            return _handle_video(chat_id, user_id, hist_key, msg, doc,
+                                 caption=caption or None)
+        if mime.startswith("audio/") or fname.endswith(
+                (".mp3", ".ogg", ".wav", ".m4a", ".flac", ".opus")):
+            msg = dict(msg); msg["audio"] = doc  # fall into voice path
+        else:
+            TEXT_EXT = (".txt", ".md", ".py", ".js", ".ts", ".json", ".csv",
+                        ".html", ".css", ".java", ".c", ".cpp", ".log",
+                        ".xml", ".yml", ".yaml", ".sh", ".ini", ".cfg",
+                        ".toml", ".rs", ".go", ".php", ".rb", ".sql")
+            if fname.endswith((".xlsx", ".xls")):
+                return send(chat_id, "📊 Excel files are not supported yet. "
+                                     "Export as CSV and send that instead.")
+            if not (fname.endswith(TEXT_EXT + (".pdf", ".docx"))
+                    or mime.startswith("text/")
+                    or mime in ("application/json", "application/xml")):
+                return send(chat_id, tr(user_id, "file_type"))
+            if doc.get("file_size", 0) > 1000000:
+                return send(chat_id, tr(user_id, "file_big"))
+            if _media_gate(chat_id, user_id):
+                return
+            tg("sendChatAction", chat_id=chat_id, action="typing")
+            try:
+                raw = _tg_download(doc["file_id"], timeout=60)
+                if fname.endswith(".pdf"):
+                    try:
+                        import io
+                        from pypdf import PdfReader
+                        content = "\n".join((p.extract_text() or "")
+                            for p in PdfReader(io.BytesIO(raw)).pages)
+                    except ImportError:
+                        return send(chat_id, "⚠️ PDF support is not "
+                                             "installed on the server yet.")
+                    except Exception as e:
+                        owner_alert("PDF read", e)
+                        return send(chat_id, "⚠️ Could not read this PDF "
+                                             "(it may be scanned/image-only).")
+                    if not content.strip():
+                        return send(chat_id, "⚠️ No readable text in this "
+                                             "PDF (scanned/image-only?).")
+                elif fname.endswith(".docx"):
+                    try:
+                        content = _docx_text(raw)
+                    except Exception as e:
+                        owner_alert("DOCX read", e)
+                        return send(chat_id, "⚠️ Could not read this DOCX file.")
+                    if not content.strip():
+                        return send(chat_id, "⚠️ No readable text in this DOCX.")
+                else:
+                    content = raw.decode("utf-8", "ignore")
+                q = caption or "Summarize this file and give the main points."
+                reply = ai_reply(user_id, f"{q}\n\n--- FILE ---\n{content}",
+                                 hist_key=hist_key, store=False)
+                history.insert_many([
+                    {"user_id": hist_key, "role": "user",
+                     "content": f"{q} [file: {doc.get('file_name', 'file')}]",
+                     "ts": time.time()},
+                    {"user_id": hist_key, "role": "assistant",
+                     "content": reply, "ts": time.time()}])
+                deliver_reply(chat_id, q, reply)
+            except Exception as e:
+                owner_alert("File handler", e)
+                send(chat_id, "⚠️ File error, please try again.")
+            return
     if (msg.get("voice") or msg.get("audio")) and user_id:
         media = msg.get("voice") or msg.get("audio")
         if (media.get("duration") or 0) > 300:
             return send(chat_id, "🎙 Voice is too long (max 5 minutes). Send a shorter one.")
-        if user_id != ADMIN_ID:
-            u = users.find_one({"user_id": user_id}) or {}
-            if u.get("banned"):
-                return send(chat_id, tr(user_id, "banned"))
-            if cfg("maintenance", False):
-                return send(chat_id, tr(user_id, "maintenance"))
-            if u.get("prompt_count", 0) >= free_limit() and not unlimited(user_id):
-                return send_join(chat_id, user_id)
-            count_prompt(user_id)
+        if _media_gate(chat_id, user_id):
+            return
         tg("sendChatAction", chat_id=chat_id, action="typing")
         try:
             f = tg("getFile", file_id=media["file_id"])["result"]
@@ -3028,7 +3321,7 @@ def health_server():
     from http.server import BaseHTTPRequestHandler, HTTPServer
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
-            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-vision-fix")
+            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-media")
         def log_message(self, *a): pass
     HTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), H).serve_forever()
 
