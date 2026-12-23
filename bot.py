@@ -700,8 +700,11 @@ def send_api_list(chat_id, message_id=None):
         first = g[0]
         on = sum(1 for a in g if a["enabled"])
         icon = "🟢" if on else "🔴"
-        rows.append([{"text": f"{icon} {provider_name(first['name'])} — {first['model']} • {len(g)} keys"[:60],
-                      "callback_data": f"adm:prov:{first['name']}"}])
+        rows.append([{"text": f"{icon} {provider_name(first['name'])} — {first['model']} • {on}/{len(g)} keys"[:52],
+                      "callback_data": f"adm:prov:{first['name']}"},
+                     {"text": "🔴 OFF" if on else "🟢 ON",
+                      "callback_data": f"adm:provtoggle:{first['name']}",
+                      "style": "danger" if on else "success"}])
     rows.append([{"text": "➕ Add API Provider", "callback_data": "adm:add", "style": "success"}])
     rows.append([{"text": "⬅️ Owner Panel", "callback_data": "adm:panel"}])
     edit_or_send(chat_id, "📋 My API Providers (tap one to manage its keys)" if len(rows) > 2 else "📋 No APIs yet.",
@@ -1883,6 +1886,13 @@ def handle_callback(cb):
         elif action == "manualmodel":
             set_state(user_id, step="manual_model")
             edit_or_send(chat_id, "✍️ Type the exact model name, I will test it before saving:", message_id=mid)
+        elif action == "provtoggle":
+            g = group_of(arg)
+            if g:
+                turn_on = not any(x["enabled"] for x in g)
+                apis.update_many({"base_url": g[0]["base_url"], "model": g[0]["model"]},
+                                 {"$set": {"enabled": turn_on}})
+            send_api_list(chat_id, message_id=mid)
         elif action == "toggle":
             g = group_of(arg)
             if g:
