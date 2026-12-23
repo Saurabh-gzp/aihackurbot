@@ -474,7 +474,8 @@ def send_settings(chat_id, user_id, message_id=None):
         [{"text": "🤖 Model", "callback_data": "model", "style": "primary"},
          {"text": "🔌 My AI (Own API)", "callback_data": "myai", "style": "success"}])
     edit_or_send(chat_id,
-         f"⚙️ Settings\n\n🌐 Language: {LANGUAGES[current][0]}",
+         f"⚙️ Settings\n\n🌐 Language: {LANGUAGES[current][0]}"
+         "\n\n🎨 /create prompt — create image",
          reply_markup=markup, message_id=message_id)
 
 def send_model_switcher(chat_id, user_id, message_id=None, page=0):
@@ -5393,7 +5394,7 @@ def health_server():
     from http.server import BaseHTTPRequestHandler, HTTPServer
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
-            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-create")
+            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-create2")
         def log_message(self, *a): pass
     HTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), H).serve_forever()
 
