@@ -431,11 +431,20 @@ def ordered_apis(cap="text", user_id=None):
     all_apis = list(apis.find({"enabled": True}).sort("priority", 1))
     capable = [a for a in all_apis if cap in api_caps(a)]
     pool = capable or all_apis
-    pool.sort(key=lambda a: (0 if a["name"] == default else 1, a["priority"]))
-    # round-robin: rotate same-priority-group APIs so many keys of one provider
-    # share load instead of the first key eating every request (rate limits)
-    if len(pool) > 1 and not default:
-        global _rr
+    pool.sort(key=lambda a: a["priority"])
+    # round-robin: rotate keys so many keys of one provider share load instead
+    # of the first key eating every request (rate limits). A ⭐ default
+    # provider's keys go first and rotate among themselves.
+    global _rr
+    dflt = next((a for a in pool if a["name"] == default), None)
+    if dflt:
+        head = [a for a in pool if (a["base_url"], a["model"]) == (dflt["base_url"], dflt["model"])]
+        tail = [a for a in pool if a not in head]
+        if len(head) > 1:
+            _rr = (_rr + 1) % len(head)
+            head = head[_rr:] + head[:_rr]
+        return head + tail
+    if len(pool) > 1:
         _rr = (_rr + 1) % len(pool)
         pool = pool[_rr:] + pool[:_rr]
     return pool
@@ -588,48 +597,85 @@ def send_admin_panel(chat_id, message_id=None):
          "any OpenAI-compatible API). Bot tries them in priority order as fallback.",
          reply_markup=admin_panel_markup(), message_id=message_id)
 
-def send_api_list(chat_id, message_id=None):
-    rows = []
-    for a in apis.find().sort("priority", 1):
-        icon = "🟢" if a["enabled"] else "🔴"
-        rows.append([{"text": f"{a['priority']}. {icon} {a['name']} — {a['model']}"[:60],
-                      "callback_data": f"adm:api:{a['name']}"}])
-    rows.append([{"text": "➕ Add API Provider", "callback_data": "adm:add", "style": "success"}])
-    rows.append([{"text": "⬅️ Owner Panel", "callback_data": "adm:panel"}])
-    edit_or_send(chat_id, "📋 My APIs (tap one to manage)" if len(rows) > 2 else "📋 No APIs yet.",
-         reply_markup={"inline_keyboard": rows}, message_id=message_id)
+def provider_name(doc_name):
+    """cohere / Cohere-01 -> Cohere (strip trailing -NN key suffix)."""
+    return re.sub(r"-\d+$", "", doc_name).title()
 
-def send_api_detail(chat_id, name, message_id=None):
+def group_apis(docs):
+    """Group key docs into providers by (base_url, model), priority order."""
+    groups = {}
+    for a in sorted(docs, key=lambda x: x["priority"]):
+        groups.setdefault((a["base_url"], a["model"]), []).append(a)
+    return list(groups.values())
+
+def provider_groups():
+    return group_apis(list(apis.find().sort("priority", 1)))
+
+def group_of(name):
+    """All key docs of the provider that doc `name` belongs to ([] if gone)."""
     a = apis.find_one({"name": name})
     if not a:
-        return edit_or_send(chat_id, "❌ API not found.", message_id=message_id)
-    caps = api_caps(a)
-    defaults = [CAP_ICON[c] for c in CAPS if cfg(f"default_{c}") == name]
+        return []
+    return list(apis.find({"base_url": a["base_url"], "model": a["model"]}).sort("priority", 1))
+
+def send_api_list(chat_id, message_id=None):
+    rows = []
+    for g in provider_groups():
+        first = g[0]
+        on = sum(1 for a in g if a["enabled"])
+        icon = "🟢" if on else "🔴"
+        rows.append([{"text": f"{icon} {provider_name(first['name'])} — {first['model']} • {len(g)} keys"[:60],
+                      "callback_data": f"adm:prov:{first['name']}"}])
+    rows.append([{"text": "➕ Add API Provider", "callback_data": "adm:add", "style": "success"}])
+    rows.append([{"text": "⬅️ Owner Panel", "callback_data": "adm:panel"}])
+    edit_or_send(chat_id, "📋 My API Providers (tap one to manage its keys)" if len(rows) > 2 else "📋 No APIs yet.",
+         reply_markup={"inline_keyboard": rows}, message_id=message_id)
+
+def send_provider_detail(chat_id, name, message_id=None):
+    g = group_of(name)
+    if not g:
+        return edit_or_send(chat_id, "❌ Provider not found.", message_id=message_id)
+    first = g[0]
+    caps = api_caps(first)
+    names = {a["name"] for a in g}
+    defaults = [CAP_ICON[c] for c in CAPS if cfg(f"default_{c}") in names]
+    on = sum(1 for a in g if a["enabled"])
     cap_btns = [[{"text": f"{'✅' if c in caps else '⬜'} {CAP_ICON[c]}",
-                  "callback_data": f"adm:cap:{name}:{c}"} for c in CAPS[i:i+3]]
+                  "callback_data": f"adm:cap:{first['name']}:{c}"} for c in CAPS[i:i+3]]
                 for i in (0, 3)]
-    def_btns = [[{"text": f"⭐ {CAP_ICON[c]}", "callback_data": f"adm:def:{name}:{c}"}
+    def_btns = [[{"text": f"⭐ {CAP_ICON[c]}", "callback_data": f"adm:def:{first['name']}:{c}"}
                  for c in CAPS[i:i+3]] for i in (0, 3)]
+    key_rows = [[{"text": f"{'🟢' if a['enabled'] else '🔴'} Key {i} {mask_key(a['api_key'])}",
+                  "callback_data": f"adm:keytoggle:{a['name']}"},
+                 {"text": "🗑", "callback_data": f"adm:keydel:{a['name']}"}]
+                for i, a in enumerate(g, 1)]
     edit_or_send(chat_id,
-         f"🔌 {a['name']}\n"
-         f"Model: {a['model']}\n"
-         f"Base URL: {a['base_url']}\n"
-         f"Key: {mask_key(a['api_key'])}\n"
-         f"Priority: {a['priority']}  •  {'🟢 Enabled' if a['enabled'] else '🔴 Disabled'}\n"
+         f"🔌 {provider_name(first['name'])}\n"
+         f"Model: {first['model']}\n"
+         f"Base URL: {first['base_url']}\n"
+         f"Keys: {on}/{len(g)} enabled (bot rotates them automatically)\n"
+         f"Priority: {first['priority']}\n"
          f"🧩 Capabilities: {', '.join(CAP_ICON[c] for c in caps)}\n"
          f"⭐ Default for: {', '.join(defaults) if defaults else '—'}\n\n"
-         "Tap capability to toggle. ⭐ row = set as default for that category.",
+         "Tap a key to enable/disable it. 🗑 deletes that key.\n"
+         "Tap capability to toggle (whole provider). ⭐ row = default for that category.",
          reply_markup={"inline_keyboard": [
-             [{"text": "🧪 Test", "callback_data": f"adm:test:{name}"},
-              {"text": "🤖 Change Model", "callback_data": f"adm:models:{name}"}],
-             [{"text": "⬆️ Priority Up", "callback_data": f"adm:up:{name}"},
-              {"text": "⬇️ Priority Down", "callback_data": f"adm:down:{name}"}],
-             [{"text": "🔴 Disable" if a["enabled"] else "🟢 Enable",
-               "callback_data": f"adm:toggle:{name}"},
-              {"text": "🗑 Delete", "callback_data": f"adm:del:{name}"}],
+             *key_rows,
+             [{"text": "➕ Add Key", "callback_data": f"adm:addkey:{first['name']}", "style": "success"}],
+             [{"text": "🧪 Test", "callback_data": f"adm:test:{first['name']}"},
+              {"text": "🤖 Change Model", "callback_data": f"adm:models:{first['name']}"}],
+             [{"text": "⬆️ Priority Up", "callback_data": f"adm:up:{first['name']}"},
+              {"text": "⬇️ Priority Down", "callback_data": f"adm:down:{first['name']}"}],
+             [{"text": "🔴 Disable All" if on else "🟢 Enable All",
+               "callback_data": f"adm:toggle:{first['name']}"},
+              {"text": "🗑 Delete Provider", "callback_data": f"adm:del:{first['name']}"}],
              *cap_btns, *def_btns,
              [{"text": "⬅️ My APIs", "callback_data": "adm:list"}],
          ]}, message_id=message_id)
+
+def send_api_detail(chat_id, name, message_id=None):
+    # old flat-list buttons land on the provider page now
+    send_provider_detail(chat_id, name, message_id=message_id)
 
 MODELS_PER_PAGE = 8
 
@@ -672,10 +718,11 @@ def finish_model_choice(chat_id, user_id, model, message_id=None):
                         [{"text": "❌ Cancel", "callback_data": "adm:cancel"}],
                     ]})
     if st.get("mode") == "change":
-        apis.update_one({"name": st["name"]}, {"$set": {"model": model, "caps": detect_caps(model),
-            "context_length": model_context(st["base_url"], st["api_key"], model)}})
+        apis.update_many({"base_url": st["base_url"], "model": st.get("old_model")},
+            {"$set": {"model": model, "caps": detect_caps(model),
+             "context_length": model_context(st["base_url"], st["api_key"], model)}})
         clear_state(user_id)
-        return send_api_detail(chat_id, st["name"], message_id=message_id)
+        return send_provider_detail(chat_id, st.get("prov") or st["name"], message_id=message_id)
     last = apis.find_one(sort=[("priority", -1)])
     prio = (last["priority"] + 1) if last else 1
     apis.insert_one({"name": st["name"], "base_url": st["base_url"],
@@ -769,6 +816,36 @@ def handle_admin_text(msg):
                  f"⚠️ Could not fetch models: {err}\n\n"
                  "➕ Add API Provider (4/4)\nType the exact model name, "
                  "I will test it before saving.")
+        return True
+    if step == "addkey":
+        tg("deleteMessage", chat_id=chat_id, message_id=msg["message_id"])
+        g = group_of(st.get("prov", ""))
+        if not g:
+            clear_state(user_id)
+            send(chat_id, "❌ Provider not found anymore.")
+            return True
+        first = g[0]
+        send(chat_id, f"🧪 Testing new key on {provider_name(first['name'])}…")
+        ok, detail = test_api(first["base_url"], text, first["model"])
+        if not ok:
+            send(chat_id, f"❌ Key test failed, not saved:\n{detail}\n\nSend another key or /cancel:",
+                 reply_markup={"inline_keyboard": [[
+                     {"text": "⬅️ Back to provider", "callback_data": f"adm:prov:{first['name']}"}]]})
+            return True
+        base_name = provider_name(first["name"])
+        n = 1
+        while apis.find_one({"name": f"{base_name}-{n:02d}"}):
+            n += 1
+        last = apis.find_one(sort=[("priority", -1)])
+        apis.insert_one({"name": f"{base_name}-{n:02d}", "base_url": first["base_url"],
+                         "api_key": text, "model": first["model"],
+                         "caps": api_caps(first),
+                         "context_length": first.get("context_length"),
+                         "priority": (last["priority"] + 1) if last else 1,
+                         "enabled": True})
+        clear_state(user_id)
+        send(chat_id, f"✅ Key added to {base_name} ({len(g) + 1} keys now, auto-rotated).")
+        send_provider_detail(chat_id, first["name"])
         return True
     if step == "manual_model":
         finish_model_choice(chat_id, user_id, text)
@@ -1478,16 +1555,18 @@ def handle_callback(cb):
                 message_id=mid)
         elif action == "cap":
             nm, cap = arg.rsplit(":", 1)
-            a = apis.find_one({"name": nm})
-            if a:
-                caps = set(api_caps(a))
+            g = group_of(nm)
+            if g:
+                caps = set(api_caps(g[0]))
                 caps.discard(cap) if cap in caps else caps.add(cap)
-                apis.update_one({"name": nm}, {"$set": {"caps": sorted(caps)}})
-            send_api_detail(chat_id, nm, message_id=mid)
+                apis.update_many({"base_url": g[0]["base_url"], "model": g[0]["model"]},
+                                 {"$set": {"caps": sorted(caps)}})
+            send_provider_detail(chat_id, nm, message_id=mid)
         elif action == "def":
             nm, cap = arg.rsplit(":", 1)
-            set_cfg(f"default_{cap}", nm)
-            send_api_detail(chat_id, nm, message_id=mid)
+            g = group_of(nm)
+            set_cfg(f"default_{cap}", g[0]["name"] if g else nm)
+            send_provider_detail(chat_id, nm, message_id=mid)
         elif action == "sysprompt":
             send_sysprompt(chat_id, message_id=mid)
         elif action == "syschange":
@@ -1513,23 +1592,69 @@ def handle_callback(cb):
         elif action == "cancel":
             clear_state(user_id)
             send_admin_panel(chat_id, message_id=mid)
-        elif action == "api":
-            send_api_detail(chat_id, arg, message_id=mid)
-        elif action == "test":
+        elif action in ("api", "prov"):
+            send_provider_detail(chat_id, arg, message_id=mid)
+        elif action == "addkey":
+            g = group_of(arg)
+            if g:
+                clear_state(user_id)
+                set_state(user_id, step="addkey", prov=g[0]["name"])
+                edit_or_send(chat_id,
+                    f"➕ Add key to {provider_name(g[0]['name'])} ({g[0]['model']})\n\n"
+                    "Send the new API key. It will be tested before saving and "
+                    "rotated automatically with the other keys.\n"
+                    "🔒 Your key message will be deleted from chat. /cancel to stop.",
+                    reply_markup={"inline_keyboard": [[
+                        {"text": "⬅️ Back", "callback_data": f"adm:prov:{g[0]['name']}"}]]},
+                    message_id=mid)
+        elif action == "keytoggle":
             a = apis.find_one({"name": arg})
             if a:
-                edit_or_send(chat_id, f"🧪 Testing {arg} ({a['model']})…", message_id=mid)
+                apis.update_one({"name": arg}, {"$set": {"enabled": not a["enabled"]}})
+                send_provider_detail(chat_id, arg, message_id=mid)
+        elif action == "keydel":
+            g = group_of(arg)
+            if len(g) <= 1:
+                edit_or_send(chat_id,
+                    "❌ This is the provider's only key. Delete the whole provider instead.",
+                    reply_markup={"inline_keyboard": [[
+                        {"text": "⬅️ Back", "callback_data": f"adm:prov:{arg}"}]]},
+                    message_id=mid)
+            else:
+                a = next(x for x in g if x["name"] == arg)
+                edit_or_send(chat_id,
+                    f"🗑 Delete this {provider_name(arg)} key ({mask_key(a['api_key'])})? "
+                    f"{len(g) - 1} keys will remain.",
+                    reply_markup={"inline_keyboard": [[
+                        {"text": "✅ Yes, delete", "callback_data": f"adm:keydelok:{arg}"},
+                        {"text": "❌ No", "callback_data": f"adm:prov:{g[0]['name']}"}]]},
+                    message_id=mid)
+        elif action == "keydelok":
+            g = group_of(arg)
+            if len(g) > 1:
+                apis.delete_one({"name": arg})
+                send_provider_detail(chat_id, g[0]["name"] if g[0]["name"] != arg else g[1]["name"],
+                                     message_id=mid)
+            else:
+                send_api_list(chat_id, message_id=mid)
+        elif action == "test":
+            g = group_of(arg)
+            if g:
+                a = next((x for x in g if x["enabled"]), g[0])
+                edit_or_send(chat_id, f"🧪 Testing {provider_name(arg)} ({a['model']}, key {mask_key(a['api_key'])})…", message_id=mid)
                 ok, detail = test_api(a["base_url"], a["api_key"], a["model"])
-                edit_or_send(chat_id, f"{'✅ Test passed' if ok else '❌ Test failed'}: {arg}\n{detail}",
-                             reply_markup={"inline_keyboard":[[{"text":"⬅️ Back","callback_data":f"adm:api:{arg}"}]]},
+                edit_or_send(chat_id, f"{'✅ Test passed' if ok else '❌ Test failed'}: {provider_name(arg)}\n{detail}",
+                             reply_markup={"inline_keyboard":[[{"text":"⬅️ Back","callback_data":f"adm:prov:{g[0]['name']}"}]]},
                              message_id=mid)
         elif action == "models":
-            a = apis.find_one({"name": arg})
-            if a:
+            g = group_of(arg)
+            if g:
+                a = next((x for x in g if x["enabled"]), g[0])
                 clear_state(user_id)
-                set_state(user_id, step="model", mode="change", name=arg,
+                set_state(user_id, step="model", mode="change", name=g[0]["name"],
+                          prov=g[0]["name"], old_model=g[0]["model"],
                           base_url=a["base_url"], api_key=a["api_key"])
-                edit_or_send(chat_id, f"🔍 Fetching models from {arg}…", message_id=mid)
+                edit_or_send(chat_id, f"🔍 Fetching models from {provider_name(arg)}…", message_id=mid)
                 models, err = fetch_models(a["base_url"], a["api_key"])
                 if models:
                     set_state(user_id, models=models, page=0)
@@ -1553,27 +1678,41 @@ def handle_callback(cb):
             set_state(user_id, step="manual_model")
             edit_or_send(chat_id, "✍️ Type the exact model name, I will test it before saving:", message_id=mid)
         elif action == "toggle":
-            a = apis.find_one({"name": arg})
-            if a:
-                apis.update_one({"name": arg}, {"$set": {"enabled": not a["enabled"]}})
-                send_api_detail(chat_id, arg, message_id=mid)
+            g = group_of(arg)
+            if g:
+                turn_on = not any(x["enabled"] for x in g)
+                apis.update_many({"base_url": g[0]["base_url"], "model": g[0]["model"]},
+                                 {"$set": {"enabled": turn_on}})
+                send_provider_detail(chat_id, arg, message_id=mid)
         elif action in ("up", "down"):
-            a = apis.find_one({"name": arg})
-            if a:
-                neighbor = apis.find_one(
-                    {"priority": {"$lt" if action == "up" else "$gt": a["priority"]}},
-                    sort=[("priority", -1 if action == "up" else 1)])
-                if neighbor:
-                    apis.update_one({"name": arg}, {"$set": {"priority": neighbor["priority"]}})
-                    apis.update_one({"name": neighbor["name"]}, {"$set": {"priority": a["priority"]}})
-                send_api_list(chat_id, message_id=mid)
+            groups = provider_groups()
+            idx = next((i for i, g in enumerate(groups)
+                        if any(x["name"] == arg for x in g)), None)
+            j = idx - 1 if action == "up" else (idx + 1 if idx is not None else None)
+            if idx is not None and j is not None and 0 <= j < len(groups):
+                groups[idx], groups[j] = groups[j], groups[idx]
+                prio = 0
+                for g in groups:
+                    for x in g:
+                        prio += 1
+                        apis.update_one({"name": x["name"]}, {"$set": {"priority": prio}})
+            send_provider_detail(chat_id, arg, message_id=mid)
         elif action == "del":
-            edit_or_send(chat_id, f"🗑 Delete API '{arg}'? This cannot be undone.",
+            g = group_of(arg)
+            edit_or_send(chat_id,
+                 f"🗑 Delete provider {provider_name(arg)} with all {len(g)} keys? "
+                 "This cannot be undone.",
                  reply_markup={"inline_keyboard": [[
                      {"text": "✅ Yes, delete", "callback_data": f"adm:delok:{arg}"},
-                     {"text": "❌ No", "callback_data": f"adm:api:{arg}"}]]}, message_id=mid)
+                     {"text": "❌ No", "callback_data": f"adm:prov:{arg}"}]]}, message_id=mid)
         elif action == "delok":
-            apis.delete_one({"name": arg})
+            g = group_of(arg)
+            if g:
+                names = {x["name"] for x in g}
+                apis.delete_many({"base_url": g[0]["base_url"], "model": g[0]["model"]})
+                for c in CAPS:
+                    if cfg(f"default_{c}") in names:
+                        set_cfg(f"default_{c}", None)
             send_api_list(chat_id, message_id=mid)
 
 def handle_guest(msg):
