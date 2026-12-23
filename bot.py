@@ -200,19 +200,19 @@ def send_settings(chat_id, user_id, message_id=None):
          reply_markup=markup, message_id=message_id)
 
 def send_model_switcher(chat_id, user_id, message_id=None):
-    groups = visible_groups()
+    entries = visible_model_entries()
     pref = (users.find_one({"user_id": user_id}, {"model_pref": 1}) or {}).get("model_pref")
-    if not groups:
+    if not entries:
         return edit_or_send(chat_id,
             "🤖 Model\n\nNo models available to switch yet.",
             reply_markup={"inline_keyboard": [[
                 {"text": "⬅️ Settings", "callback_data": "settings"}]]},
             message_id=message_id)
-    keys = [prov_key(g[0]) for g in groups]
+    keys = [f"{e['base']}|{e['model']}" for e in entries]
     rows = [[{"text": ("✅ " if pref not in keys else "") + "✨ Auto (default)",
               "callback_data": "model:set:auto"}]]
-    for i, g in enumerate(groups):
-        label = f"{provider_name(g[0]['name'])} — {g[0]['model']}"
+    for i, e in enumerate(entries):
+        label = f"{e['provider']} • {e['display']}"
         rows.append([{"text": ("✅ " if pref == keys[i] else "") + label[:55],
                       "callback_data": f"model:set:{i}"}])
     rows.append([{"text": "⬅️ Settings", "callback_data": "settings"}])
@@ -492,14 +492,20 @@ def ordered_apis(cap="text", user_id=None):
     # rest as fallback. Hidden/disabled/deleted pref silently = auto.
     if user_id:
         pref = (users.find_one({"user_id": user_id}, {"model_pref": 1}) or {}).get("model_pref")
-        if pref and pref in visible_providers():
-            head = [a for a in pool if prov_key(a) == pref]
-            if head:
-                tail = [a for a in pool if a not in head]
-                if len(head) > 1:
-                    _rr = (_rr + 1) % len(head)
-                    head = head[_rr:] + head[:_rr]
-                return head + tail
+        if pref and "|" in pref:
+            pbase, pmodel = pref.rsplit("|", 1)
+            if any(e["base"] == pbase and e["model"] == pmodel
+                   for e in visible_models()):
+                # same provider keys (any model group), model overridden
+                src = [a for a in pool if a["base_url"] == pbase]
+                if src:
+                    head = [{**a, "model": pmodel, "context_length": None,
+                             "caps": detect_caps(pmodel)} for a in src]
+                    tail = [a for a in pool if a not in src]
+                    if len(head) > 1:
+                        _rr = (_rr + 1) % len(head)
+                        head = head[_rr:] + head[:_rr]
+                    return head + tail
     # round-robin: rotate keys so many keys of one provider share load instead
     # of the first key eating every request (rate limits). A ⭐ default
     # provider's keys go first and rotate among themselves.
@@ -686,11 +692,56 @@ def visible_providers():
     v = cfg("visible_providers", []) or []
     return list(v) if isinstance(v, list) else []
 
-def visible_groups():
-    """Provider groups the owner exposed in the user model switcher."""
-    vis = set(visible_providers())
-    return [g for g in provider_groups()
-            if prov_key(g[0]) in vis and any(a["enabled"] for a in g)]
+def visible_models():
+    """Models shown in user switcher: [{base, model, display}].
+    Migrates legacy visible_providers ("base|model") on read."""
+    v = cfg("visible_models", None)
+    if isinstance(v, list) and v:
+        out = []
+        for e in v:
+            if isinstance(e, dict) and e.get("base") and e.get("model"):
+                out.append({"base": e["base"], "model": e["model"],
+                            "display": e.get("display") or e["model"]})
+        if out:
+            return out
+    out = []
+    for key in visible_providers():
+        if "|" in key:
+            base, model = key.rsplit("|", 1)
+            out.append({"base": base, "model": model, "display": model})
+    return out
+
+def save_visible_models(entries):
+    """Dedupe + persist; keep legacy visible_providers in sync."""
+    seen, out = set(), []
+    for e in entries:
+        k = (e["base"], e["model"])
+        if k not in seen:
+            seen.add(k)
+            out.append({"base": e["base"], "model": e["model"],
+                        "display": e.get("display") or e["model"]})
+    set_cfg("visible_models", out)
+    set_cfg("visible_providers", [f"{e['base']}|{e['model']}" for e in out])
+    return out
+
+def visible_model_entries():
+    """Visible models whose provider has enabled keys, + provider name."""
+    out = []
+    for e in visible_models():
+        docs = list(apis.find({"base_url": e["base"], "enabled": True})
+                    .sort("priority", 1))
+        if docs:
+            out.append({**e, "provider": provider_name(docs[0]["name"])})
+    return out
+
+def toggle_visible_model(base, model):
+    entries = visible_models()
+    if any(e["base"] == base and e["model"] == model for e in entries):
+        entries = [e for e in entries
+                   if not (e["base"] == base and e["model"] == model)]
+    else:
+        entries.append({"base": base, "model": model, "display": model})
+    return save_visible_models(entries)
 
 def group_of(name):
     """All key docs of the provider that doc `name` belongs to ([] if gone)."""
@@ -724,7 +775,8 @@ def send_provider_detail(chat_id, name, message_id=None):
     names = {a["name"] for a in g}
     defaults = [CAP_ICON[c] for c in CAPS if cfg(f"default_{c}") in names]
     on = sum(1 for a in g if a["enabled"])
-    vis = prov_key(first) in visible_providers()
+    shown = [e for e in visible_models() if e["base"] == first["base_url"]]
+    vis = any(e["model"] == first["model"] for e in shown)
     cap_btns = [[{"text": f"{'✅' if c in caps else '⬜'} {CAP_ICON[c]}",
                   "callback_data": f"adm:cap:{first['name']}:{c}"} for c in CAPS[i:i+3]]
                 for i in (0, 3)]
@@ -742,14 +794,17 @@ def send_provider_detail(chat_id, name, message_id=None):
          f"Priority: {first['priority']}\n"
          f"🧩 Capabilities: {', '.join(CAP_ICON[c] for c in caps)}\n"
          f"⭐ Default for: {', '.join(defaults) if defaults else '—'}\n"
-         f"👁 Visible to users: {'✅ Yes — in model switcher' if vis else '❌ No'}\n\n"
+         f"👁 Main model in switcher: {'✅ Yes' if vis else '❌ No'}\n"
+         f"🎛 Models shown to users: {len(shown)}\n\n"
          "Tap a key to enable/disable it. 🗑 deletes that key.\n"
          "Tap capability to toggle (whole provider). ⭐ row = default for that category.",
          reply_markup={"inline_keyboard": [
              *key_rows,
              [{"text": "➕ Add Key", "callback_data": f"adm:addkey:{first['name']}", "style": "success"}],
-             [{"text": "👁 Hide from users" if vis else "👁 Show to users (model switcher)",
-               "callback_data": f"adm:vis:{first['name']}"}],
+             [{"text": "👁 Hide main model" if vis else "👁 Show main model",
+               "callback_data": f"adm:vis:{first['name']}"},
+              {"text": "🎛 Models shown to users",
+               "callback_data": f"adm:vmodels:{first['name']}", "style": "primary"}],
              [{"text": "🧪 Test", "callback_data": f"adm:test:{first['name']}"},
               {"text": "🤖 Change Model", "callback_data": f"adm:models:{first['name']}"}],
              [{"text": "⬆️ Priority Up", "callback_data": f"adm:up:{first['name']}"},
@@ -761,11 +816,69 @@ def send_provider_detail(chat_id, name, message_id=None):
              [{"text": "⬅️ My APIs", "callback_data": "adm:list"}],
          ]}, message_id=message_id)
 
+MODELS_PER_PAGE = 8
+
+def send_visible_models_screen(chat_id, user_id, prov_name, page=0,
+                               message_id=None, refetch=False):
+    """Owner: choose which of this provider's models users see + display names."""
+    g = group_of(prov_name)
+    if not g:
+        return edit_or_send(chat_id, "❌ Provider not found.", message_id=message_id)
+    first = g[0]
+    st = get_state(user_id)
+    models = st.get("vm_models") if st.get("vm_base") == first["base_url"] else None
+    if refetch or not models:
+        a = next((x for x in g if x["enabled"]), first)
+        edit_or_send(chat_id, f"🔍 Fetching models from {provider_name(prov_name)}…",
+                     message_id=message_id)
+        fetched, err = fetch_models(a["base_url"], a["api_key"])
+        models = list(fetched)
+        for m in [first["model"]] + [e["model"] for e in visible_models()
+                                     if e["base"] == first["base_url"]]:
+            if m not in models:
+                models.append(m)
+        if err and not fetched:
+            models = models or [first["model"]]
+    set_state(user_id, step="visible_models", vm_prov=first["name"],
+              vm_base=first["base_url"], vm_models=models, vm_page=page)
+    shown = {e["model"]: e["display"] for e in visible_models()
+             if e["base"] == first["base_url"]}
+    pages = max(1, (len(models) + MODELS_PER_PAGE - 1) // MODELS_PER_PAGE)
+    page = min(max(page, 0), pages - 1)
+    rows = []
+    for i, m in enumerate(models[page * MODELS_PER_PAGE:(page + 1) * MODELS_PER_PAGE],
+                          start=page * MODELS_PER_PAGE):
+        on = m in shown
+        label = shown[m] if on else m
+        if on and shown[m] != m:
+            label = f"{shown[m]} ({m})"
+        row = [{"text": f"{'✅' if on else '⬜'} {label}"[:52],
+                "callback_data": f"adm:mv:{i}"}]
+        if on:
+            row.append({"text": "✏️ Rename", "callback_data": f"adm:mr:{i}"})
+        rows.append(row)
+    nav = []
+    if page > 0:
+        nav.append({"text": "⬅️ Prev", "callback_data": f"adm:mpage:{page - 1}"})
+    if page < pages - 1:
+        nav.append({"text": "Next ➡️", "callback_data": f"adm:mpage:{page + 1}"})
+    if nav:
+        rows.append(nav)
+    rows.append([{"text": "✍️ Add model manually", "callback_data": "adm:vmadd"},
+                 {"text": "🔄 Refresh list", "callback_data": "adm:vmrefresh"}])
+    rows.append([{"text": "⬅️ Back to provider",
+                  "callback_data": f"adm:prov:{first['name']}"}])
+    edit_or_send(chat_id,
+        f"🎛 {provider_name(prov_name)} — models shown to users\n\n"
+        f"{len(shown)} shown • {len(models)} models • page {page + 1}/{pages}\n"
+        "Tap ✅/⬜ to show/hide. ✏️ Rename sets the name users see "
+        "(real model stays hidden).",
+        reply_markup={"inline_keyboard": rows}, message_id=message_id)
+
 def send_api_detail(chat_id, name, message_id=None):
     # old flat-list buttons land on the provider page now
     send_provider_detail(chat_id, name, message_id=message_id)
 
-MODELS_PER_PAGE = 8
 
 def send_model_picker(chat_id, user_id, page=0, message_id=None):
     st = get_state(user_id)
@@ -809,11 +922,13 @@ def finish_model_choice(chat_id, user_id, model, message_id=None):
         apis.update_many({"base_url": st["base_url"], "model": st.get("old_model")},
             {"$set": {"model": model, "caps": detect_caps(model),
              "context_length": model_context(st["base_url"], st["api_key"], model)}})
-        old_key = f"{st['base_url']}|{st.get('old_model')}"
-        vis = visible_providers()
-        if old_key in vis:  # keep provider visible under its new model
-            set_cfg("visible_providers",
-                    [f"{st['base_url']}|{model}" if v == old_key else v for v in vis])
+        entries = visible_models()
+        for e in entries:  # keep shown under new model, keep custom display
+            if e["base"] == st["base_url"] and e["model"] == st.get("old_model"):
+                if e["display"] == e["model"]:
+                    e["display"] = model
+                e["model"] = model
+        save_visible_models(entries)
         clear_state(user_id)
         return send_provider_detail(chat_id, st.get("prov") or st["name"], message_id=message_id)
     last = apis.find_one(sort=[("priority", -1)])
@@ -942,6 +1057,34 @@ def handle_admin_text(msg):
         return True
     if step == "manual_model":
         finish_model_choice(chat_id, user_id, text)
+        return True
+    if step == "model_rename":
+        base, model = st.get("vm_base"), st.get("vm_model")
+        display = model if text.lower() == "reset" else text[:60]
+        entries = visible_models()
+        for e in entries:
+            if e["base"] == base and e["model"] == model:
+                e["display"] = display
+        save_visible_models(entries)
+        send(chat_id, f"✅ Users will see: {display}")
+        send_visible_models_screen(chat_id, user_id, st.get("vm_prov", ""),
+                                   page=st.get("vm_page", 0))
+        return True
+    if step == "model_addmanual":
+        model = text.split()[0][:120]
+        base = st.get("vm_base")
+        entries = visible_models()
+        if not any(e["base"] == base and e["model"] == model for e in entries):
+            entries.append({"base": base, "model": model, "display": model})
+            save_visible_models(entries)
+        models = st.get("vm_models") or []
+        if model not in models:
+            models.append(model)
+            set_state(user_id, vm_models=models)
+        send(chat_id, f"✅ Added and shown to users: {model}\n"
+                      "Tap ✏️ Rename on it to change the display name.")
+        send_visible_models_screen(chat_id, user_id, st.get("vm_prov", ""),
+                                   page=st.get("vm_page", 0))
         return True
     return False
 
@@ -1699,11 +1842,12 @@ def handle_callback(cb):
             users.update_one({"user_id": user_id},
                              {"$set": {"user_id": user_id, "model_pref": None}}, upsert=True)
         elif arg.isdigit():
-            groups = visible_groups()
-            if int(arg) < len(groups):
+            entries = visible_model_entries()
+            if int(arg) < len(entries):
+                e = entries[int(arg)]
                 users.update_one({"user_id": user_id},
                     {"$set": {"user_id": user_id,
-                              "model_pref": prov_key(groups[int(arg)][0])}}, upsert=True)
+                              "model_pref": f"{e['base']}|{e['model']}"}}, upsert=True)
         return send_model_switcher(chat_id, user_id, message_id=mid)
     if data == "settings":
         tg("answerCallbackQuery", callback_query_id=cb["id"])
@@ -1809,11 +1953,53 @@ def handle_callback(cb):
         elif action == "vis":
             g = group_of(arg)
             if g:
-                key = prov_key(g[0])
-                vis = visible_providers()
-                vis.remove(key) if key in vis else vis.append(key)
-                set_cfg("visible_providers", vis)
+                toggle_visible_model(g[0]["base_url"], g[0]["model"])
                 send_provider_detail(chat_id, arg, message_id=mid)
+        elif action == "vmodels":
+            send_visible_models_screen(chat_id, user_id, arg, message_id=mid)
+        elif action in ("mv", "mr"):
+            st = get_state(user_id)
+            models = st.get("vm_models") or []
+            idx = int(arg) if arg.isdigit() else -1
+            if not (0 <= idx < len(models)) or not st.get("vm_base"):
+                edit_or_send(chat_id, "❌ Session expired. Open the provider again.",
+                             message_id=mid)
+            elif action == "mv":
+                toggle_visible_model(st["vm_base"], models[idx])
+                send_visible_models_screen(chat_id, user_id, st.get("vm_prov", ""),
+                                           page=st.get("vm_page", 0), message_id=mid)
+            else:
+                set_state(user_id, step="model_rename", vm_model=models[idx])
+                cur = next((e["display"] for e in visible_models()
+                            if e["base"] == st["vm_base"]
+                            and e["model"] == models[idx]), models[idx])
+                edit_or_send(chat_id,
+                    f"✏️ Display name for {models[idx]}\n"
+                    f"Users currently see: {cur}\n\n"
+                    "Send the new name (e.g. GPT-5 Turbo), "
+                    "or send reset to show the real model name. /cancel to stop.",
+                    reply_markup={"inline_keyboard": [[
+                        {"text": "⬅️ Back",
+                         "callback_data": f"adm:mpage:{st.get('vm_page', 0)}"}]]},
+                    message_id=mid)
+        elif action == "mpage":
+            st = get_state(user_id)
+            send_visible_models_screen(chat_id, user_id, st.get("vm_prov", ""),
+                page=int(arg) if arg.lstrip("-").isdigit() else 0, message_id=mid)
+        elif action == "vmadd":
+            st = get_state(user_id)
+            set_state(user_id, step="model_addmanual")
+            edit_or_send(chat_id,
+                "✍️ Send the exact model ID to add and show to users "
+                "(it will use this provider's keys). /cancel to stop.",
+                reply_markup={"inline_keyboard": [[
+                    {"text": "⬅️ Back",
+                     "callback_data": f"adm:mpage:{st.get('vm_page', 0)}"}]]},
+                message_id=mid)
+        elif action == "vmrefresh":
+            st = get_state(user_id)
+            send_visible_models_screen(chat_id, user_id, st.get("vm_prov", ""),
+                                       message_id=mid, refetch=True)
         elif action == "addkey":
             g = group_of(arg)
             if g:
@@ -1940,8 +2126,11 @@ def handle_callback(cb):
                 for c in CAPS:
                     if cfg(f"default_{c}") in names:
                         set_cfg(f"default_{c}", None)
-                vis = [v for v in visible_providers() if v != prov_key(g[0])]
-                set_cfg("visible_providers", vis)
+                remaining = apis.count_documents({"base_url": g[0]["base_url"]})
+                entries = [e for e in visible_models()
+                           if not (e["base"] == g[0]["base_url"] and
+                                   (remaining == 0 or e["model"] == g[0]["model"]))]
+                save_visible_models(entries)
             send_api_list(chat_id, message_id=mid)
 
 def handle_guest(msg):
@@ -1997,7 +2186,7 @@ def health_server():
     from http.server import BaseHTTPRequestHandler, HTTPServer
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
-            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-stop-cmd")
+            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-visible-models")
         def log_message(self, *a): pass
     HTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), H).serve_forever()
 
