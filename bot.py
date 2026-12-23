@@ -217,9 +217,13 @@ def ai_stream(chat_id, user_id, text):
                     if payload == b"[DONE]":
                         break
                     try:
-                        delta = json.loads(payload)["choices"][0]["delta"].get("content") or ""
+                        d = json.loads(payload)["choices"][0]["delta"]
+                        delta = d.get("content") or ""
+                        reason = d.get("reasoning_content") or d.get("reasoning") or ""
                     except Exception:
                         continue
+                    if reason:
+                        full = "<think>" + reason + "</think>" + full if "<think>" not in full else full.replace("</think>", reason + "</think>", 1)
                     full += delta
                     if time.time() - last_push > 0.35 and full.strip():
                         think, shown = split_thinking(full)
