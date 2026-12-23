@@ -384,6 +384,9 @@ STOPPED = set()
 ACTIVE = {}  # user_id -> set of draft_ids currently generating
 _rr = 0
 _rr_own = 0
+_req_counter = 0
+_prov_fail = {}  # (req_id, base, kind) -> failure tracking for alerts
+_prov_fail_lock = threading.Lock()
 
 
 # ---------- Key cooldown + usage logging + stats ----------
@@ -415,6 +418,44 @@ def _usage_tokens(data):
     except Exception:
         return None
 
+def _provider_failure_alert(api, status, kind, detail, cooldown, now):
+    """Alert owner only when ALL attempts (all models) of this provider
+    failed for this request - not per model. Attempts carry _req_id /
+    _prov_total / _prov_models stamps from ordered_apis. Unstamped calls
+    keep the old immediate alert."""
+    prov = provider_name(api.get("name", "?"))
+    total = api.get("_prov_total") or 0
+    if not api.get("_req_id") or not total:
+        owner_alert(f"Provider {prov} ({kind})",
+                    f"key {api.get('name')} model {api.get('model')}: {detail or 'failed'}"
+                    + (f" - key cooled {int(cooldown-now)}s" if cooldown else ""),
+                    code=status or "network",
+                    throttle_key=f"prov|{api.get('base_url')}|{status}")
+        return
+    key = (api["_req_id"], api.get("base_url"), kind)
+    alert = None
+    with _prov_fail_lock:
+        if len(_prov_fail) > 200:  # prune stale partial trackers
+            for k in [k for k, v in _prov_fail.items() if now - v["ts"] > 3600]:
+                _prov_fail.pop(k, None)
+        tr = _prov_fail.setdefault(key, {"fails": 0, "models": [], "ts": now})
+        tr["fails"] += 1
+        tr["ts"] = now
+        if api.get("model") not in tr["models"]:
+            tr["models"].append(api.get("model"))
+        if tr["fails"] >= total:
+            alert = (list(tr["models"]), tr["fails"])
+            _prov_fail.pop(key, None)
+    if alert:
+        models, fails = alert
+        owner_alert(f"Provider {prov} ({kind}) - all models failed",
+                    f"{fails} attempts, models tried: {', '.join(map(str, models))}. "
+                    f"Last: key {api.get('name')} model {api.get('model')}: "
+                    f"{detail or 'failed'}"
+                    + (f" - key cooled {int(cooldown-now)}s" if cooldown else ""),
+                    code=status or "network",
+                    throttle_key=f"prov|{api.get('base_url')}|{kind}")
+
 def record_result(api, ok, status, latency_ms, tokens=None, user_id=None,
                   kind="text", detail=""):
     """Update key health (cooldown) + log usage + alert owner on failure.
@@ -422,27 +463,31 @@ def record_result(api, ok, status, latency_ms, tokens=None, user_id=None,
     try:
         now = time.time()
         if ok:
+            if api.get("_req_id"):
+                with _prov_fail_lock:
+                    _prov_fail.pop((api["_req_id"], api.get("base_url"), kind), None)
             if api.get("fail_count") or api.get("cooldown_until"):
                 _api_coll(api).update_one(_api_filter(api),
                     {"$set": {"fail_count": 0, "cooldown_until": 0}})
         else:
-            fails = int(api.get("fail_count") or 0) + 1
+            # Key-health: only auth/rate errors cool the KEY. Model-level
+            # errors (404 model gone, 503 queue full for that model, 400,
+            # empty 200) must not cool the key for other models.
             cooldown = 0
             if status == 429:
                 cooldown = now + 60
             elif status in (401, 403):
                 cooldown = now + 3600
-            elif (status == 0 or (status or 0) >= 500) and fails >= 3:
+            count_fail = status == 0 or ((status or 0) >= 500 and status != 503)
+            fails = int(api.get("fail_count") or 0) + (1 if count_fail else 0)
+            if count_fail and fails >= 3 and not cooldown:
                 cooldown = now + 30
-            upd = {"fail_count": fails}
-            if cooldown:
-                upd["cooldown_until"] = cooldown
-            _api_coll(api).update_one(_api_filter(api), {"$set": upd})
-            owner_alert(f"Provider {provider_name(api.get('name','?'))} ({kind})",
-                        f"key {api.get('name')} model {api.get('model')}: {detail or 'failed'}"
-                        + (f" - key cooled {int(cooldown-now)}s" if cooldown else ""),
-                        code=status or "network",
-                        throttle_key=f"prov|{api.get('base_url')}|{status}")
+            if count_fail or cooldown:
+                upd = {"fail_count": fails}
+                if cooldown:
+                    upd["cooldown_until"] = cooldown
+                _api_coll(api).update_one(_api_filter(api), {"$set": upd})
+            _provider_failure_alert(api, status, kind, detail, cooldown, now)
         usage.insert_one({
             "ts": now, "ts_dt": datetime.fromtimestamp(now, timezone.utc),
             "provider": provider_name(api.get("name", "?")),
@@ -611,7 +656,7 @@ def ai_stream(chat_id, user_id, text, hist_key=None):
     ACTIVE.get(user_id, set()).discard(draft_id)
     if tried:
         owner_alert("All providers down (stream)",
-                    f"{tried} keys tried, none replied. User {user_id}",
+                    f"{tried} attempts tried, none replied. User {user_id}",
                     throttle_key="alldown|stream")
     return False
 
@@ -692,12 +737,119 @@ def detect_caps(model):
 def api_caps(a):
     return a.get("caps") or detect_caps(a.get("model", ""))
 
+def _stamp_attempts(attempts, req_id):
+    """Stamp each attempt with request id + provider attempt total + model
+    list, so record_result can alert only when a provider fully failed."""
+    totals, models = {}, {}
+    for a in attempts:
+        totals[a["base_url"]] = totals.get(a["base_url"], 0) + 1
+        models.setdefault(a["base_url"], [])
+        if a["model"] not in models[a["base_url"]]:
+            models[a["base_url"]].append(a["model"])
+    for a in attempts:
+        a["_req_id"] = req_id
+        a["_prov_total"] = totals[a["base_url"]]
+        a["_prov_models"] = models[a["base_url"]]
+    return attempts
+
+def _build_attempts(all_docs, visible, cap, pref=None, default_name=None,
+                    rr=0, req_id=0):
+    """Attempt list, provider by provider (switching provider is LAST):
+    for each provider, primary model first, then ALL its other visible
+    models, each with a bounded rotating slice of its keys
+    (per-provider cap ~16 attempts, total cap 40). pref=(base, model)
+    puts that provider+model first; default_name's provider next/first.
+    Cooled keys skipped if any fresh key exists anywhere."""
+    docs = sorted(all_docs, key=lambda a: a.get("priority", 0))
+    groups, order = {}, []
+    for a in docs:
+        if a["base_url"] not in groups:
+            groups[a["base_url"]] = []
+            order.append(a["base_url"])
+        groups[a["base_url"]].append(a)
+    vis_by_base = {}
+    for e in visible or []:
+        vis_by_base.setdefault(e["base"], [])
+        if e["model"] not in vis_by_base[e["base"]]:
+            vis_by_base[e["base"]].append(e["model"])
+
+    def model_caps(base, model):
+        caps = set()
+        for a in groups[base]:
+            if a["model"] == model:
+                caps.update(api_caps(a))
+        return sorted(caps) if caps else detect_caps(model)
+
+    def candidate_models(base):
+        primary = []
+        for a in groups[base]:
+            if a["model"] not in primary:
+                primary.append(a["model"])
+        return primary, vis_by_base.get(base, [])
+
+    any_capable = any(cap in model_caps(base, m)
+                      for base in order
+                      for m in candidate_models(base)[0] + candidate_models(base)[1])
+    # provider order: user pref, then category default, then priority
+    head = []
+    if pref and pref[0] in groups:
+        head.append(pref[0])
+    dflt = next((a for a in docs if a["name"] == default_name), None)
+    if dflt and dflt["base_url"] not in head:
+        head.insert(0 if not head else 1, dflt["base_url"])
+    order = head + [b for b in order if b not in head]
+
+    now = time.time()
+    any_fresh = any((a.get("cooldown_until") or 0) <= now for a in docs)
+    attempts = []
+    for base in order:
+        gdocs = groups[base]
+        primary, vis = candidate_models(base)
+        if pref and base == pref[0]:
+            models = [pref[1]] + [m for m in vis if m != pref[1]] \
+                     + [m for m in primary if m != pref[1] and m not in vis]
+        elif dflt and base == dflt["base_url"]:
+            models = [dflt["model"]] + [m for m in vis if m != dflt["model"]] \
+                     + [m for m in primary if m != dflt["model"] and m not in vis]
+        else:
+            models = primary[:1] + [m for m in vis if m not in primary[:1]] \
+                     + primary[1:]
+            models = list(dict.fromkeys(models))
+        if any_capable:
+            models = [m for m in models if cap in model_caps(base, m)]
+        else:
+            models = [m for m in models if m in primary]  # old fallback
+        if not models:
+            continue
+        keys = [a for a in gdocs if (a.get("cooldown_until") or 0) <= now] \
+            if any_fresh else list(gdocs)
+        if not keys:
+            continue  # whole provider cooled, fresh keys exist elsewhere
+        per_model = max(1, min(len(keys), 16 // max(1, len(models))))
+        offset = rr % len(keys)
+        rotated = keys[offset:] + keys[:offset]
+        cursor = 0
+        for model in models:
+            caps = model_caps(base, model)
+            for i in range(per_model):
+                key = rotated[(cursor + i) % len(rotated)]
+                attempts.append({**key, "model": model, "caps": caps,
+                                 "context_length": key.get("context_length")
+                                 if model == key["model"] else None})
+            cursor += per_model
+        if len(attempts) >= 40:
+            break
+    return _stamp_attempts(attempts[:40], req_id)
+
 def ordered_apis(cap="text", user_id=None):
-    """Default API for category first, then priority order. Only capable ones,
-    falling back to all enabled if none marked capable."""
-    global _rr, _rr_own
+    """Attempts in routing order: own BYOK first; else user model pref,
+    then category-default provider, then providers by priority. Within a
+    provider ALL its models (primary + visible) are tried before moving
+    to the next provider."""
+    global _rr, _rr_own, _req_counter
+    _req_counter += 1
+    req_id = _req_counter
     default = cfg(f"default_{cap}")
-    own = []
     if user_id:
         own = list(user_apis.find({"user_id": user_id, "enabled": True}))
         own = [a for a in own if cap in api_caps(a)] or own
@@ -705,44 +857,25 @@ def ordered_apis(cap="text", user_id=None):
             if len(own) > 1:  # rotate user's own keys like owner keys
                 _rr_own = (_rr_own + 1) % len(own)
                 own = own[_rr_own:] + own[:_rr_own]
-            return _drop_cooled(own)  # user's own API first, no owner quota used
-    all_apis = list(apis.find({"enabled": True}).sort("priority", 1))
-    capable = [a for a in all_apis if cap in api_caps(a)]
-    pool = capable or all_apis
-    pool.sort(key=lambda a: a.get("priority", 0))
-    # user's model switcher choice: that provider's keys first (rotating),
-    # rest as fallback. Hidden/disabled/deleted pref silently = auto.
+            # user's own API first, no owner quota used
+            return _stamp_attempts([dict(a) for a in _drop_cooled(own)][:40],
+                                   req_id)
+    all_docs = list(apis.find({"enabled": True}).sort("priority", 1))
+    if not all_docs:
+        return []
+    pref = None
     if user_id:
-        pref = (users.find_one({"user_id": user_id}, {"model_pref": 1}) or {}).get("model_pref")
-        if pref and "|" in pref:
-            pbase, pmodel = pref.rsplit("|", 1)
+        raw = (users.find_one({"user_id": user_id}, {"model_pref": 1})
+               or {}).get("model_pref")
+        if raw and "|" in raw:
+            pbase, pmodel = raw.rsplit("|", 1)
+            # hidden/disabled/deleted pref silently = auto
             if any(e["base"] == pbase and e["model"] == pmodel
                    for e in visible_models()):
-                # same provider keys (any model group), model overridden
-                src = [a for a in pool if a["base_url"] == pbase]
-                if src:
-                    head = [{**a, "model": pmodel, "context_length": None,
-                             "caps": detect_caps(pmodel)} for a in src]
-                    tail = [a for a in pool if a not in src]
-                    if len(head) > 1:
-                        _rr = (_rr + 1) % len(head)
-                        head = head[_rr:] + head[:_rr]
-                    return _drop_cooled(head + tail)
-    # round-robin: rotate keys so many keys of one provider share load instead
-    # of the first key eating every request (rate limits). A ⭐ default
-    # provider's keys go first and rotate among themselves.
-    dflt = next((a for a in pool if a["name"] == default), None)
-    if dflt:
-        head = [a for a in pool if (a["base_url"], a["model"]) == (dflt["base_url"], dflt["model"])]
-        tail = [a for a in pool if a not in head]
-        if len(head) > 1:
-            _rr = (_rr + 1) % len(head)
-            head = head[_rr:] + head[:_rr]
-        return _drop_cooled(head + tail)
-    if len(pool) > 1:
-        _rr = (_rr + 1) % len(pool)
-        pool = pool[_rr:] + pool[:_rr]
-    return _drop_cooled(pool)
+                pref = (pbase, pmodel)
+    _rr += 1
+    return _build_attempts(all_docs, visible_models(), cap, pref=pref,
+                           default_name=default, rr=_rr, req_id=req_id)
 
 def split_thinking(text):
     """Return (thinking, main). Thinking shown live in quote, never stored."""
@@ -2550,7 +2683,7 @@ def health_server():
     from http.server import BaseHTTPRequestHandler, HTTPServer
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
-            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-cooldown-stats-alerts")
+            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-model-fallback")
         def log_message(self, *a): pass
     HTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), H).serve_forever()
 
