@@ -91,6 +91,30 @@ def send(chat_id, text, reply_markup=None):
         last = r
     return last
 
+def deliver_reply(chat_id, question, reply, reply_markup=None):
+    """Full reply in chat (split into parts if >1 message).
+    If it does not fit in one message, also send complete reply as .txt
+    named from the first 4 words of the question."""
+    import io
+    chunks = [reply[i:i+3900] for i in range(0, len(reply), 3900)] or [reply]
+    for i, chunk in enumerate(chunks):
+        label = f"📄 Part {i+1}/{len(chunks)}\n\n" if len(chunks) > 1 else ""
+        kw = {"chat_id": chat_id, "text": md_to_html(label + chunk), "parse_mode": "HTML",
+              "link_preview_options": {"is_disabled": True}}
+        if reply_markup and i == len(chunks) - 1:
+            kw["reply_markup"] = reply_markup
+        r = tg("sendMessage", **kw)
+        if not r.get("ok"):
+            kw.pop("parse_mode"); kw["text"] = label + chunk
+            tg("sendMessage", **kw)
+    if len(reply) > 3900:
+        words = re.findall(r"[A-Za-z0-9']+", question or "")[:4]
+        fname = (" ".join(words) or "response") + ".txt"
+        requests.post(f"{TG}/sendDocument",
+            data={"chat_id": chat_id, "caption": "📄 Complete response"},
+            files={"document": (fname, io.BytesIO(reply.encode()), "text/plain")},
+            timeout=60)
+
 def send_rich(chat_id, markdown, reply_markup=None):
     """Bot API 10.1 rich message (headings/lists/tables), fallback to plain send."""
     kw = {"chat_id": chat_id, "rich_message": {"markdown": markdown}}
@@ -198,8 +222,11 @@ def ai_stream(chat_id, user_id, text):
                         continue
                     full += delta
                     if time.time() - last_push > 0.7 and full.strip():
+                        shown = clean_reply(full)
+                        if len(shown) > 3900:
+                            shown = "… (continued)\n\n" + shown[-3850:]
                         tg("sendMessageDraft", chat_id=chat_id, draft_id=draft_id,
-                           text=md_to_html(clean_reply(full)[-3900:] or "🤔 Thinking…"), parse_mode="HTML")
+                           text=md_to_html(shown or "🤔 Thinking…"), parse_mode="HTML")
                         last_push = time.time()
                 if full.strip():
                     reply = clean_reply(full)
@@ -211,7 +238,7 @@ def ai_stream(chat_id, user_id, text):
                     markup = {"inline_keyboard": [[
                         {"text": "🔄 Regenerate", "callback_data": "regen", "style": "primary"},
                         {"text": "📋 Copy", "copy_text": {"text": reply[:256]}, "style": "success"}]]}
-                    send(chat_id, reply, reply_markup=markup)
+                    deliver_reply(chat_id, text, reply, reply_markup=markup)
                     return True
         except Exception as e:
             print("stream fail", api.get("name"), str(e)[:150])
@@ -839,7 +866,7 @@ def handle(msg):
             if transcript:
                 send(chat_id, f"🎤 _{transcript}_")
                 if not ai_stream(chat_id, user_id, transcript):
-                    send(chat_id, ai_reply(user_id, transcript))
+                    deliver_reply(chat_id, transcript, ai_reply(user_id, transcript))
             else:
                 send(chat_id, "⚠️ Could not understand the voice — the admin needs to add an audio/Whisper model and set it as the ⭐ Audio default.")
         except Exception as e:
@@ -958,7 +985,7 @@ def handle(msg):
        reaction=[{"type": "emoji", "emoji": "👀"}])
     tg("sendChatAction", chat_id=chat_id, action="typing")
     if not ai_stream(chat_id, user_id, text):
-        send(chat_id, ai_reply(user_id, text))
+        deliver_reply(chat_id, text, ai_reply(user_id, text))
 
 def send_myai_picker(chat_id, user_id, page=0, message_id=None):
     st = get_state(user_id); models = st.get("models", [])
