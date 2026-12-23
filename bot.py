@@ -148,8 +148,8 @@ def send_myai(chat_id, user_id, message_id=None):
     rows.append([{"text": "➕ Add My API", "callback_data": "myai:add", "style": "success"}])
     rows.append([{"text": "⬅️ Settings", "callback_data": "settings"}])
     edit_or_send(chat_id,
-        "🔌 **My AI**\n\nApni khud ki OpenAI-compatible API lagao aur bina limit ke use karo.\n"
-        "Tumhari API sirf tumhare liye chalegi, kisi aur ko nahi dikhegi.",
+        "🔌 **My AI**\n\nAdd your own OpenAI-compatible API and use it without limits.\n"
+        "Your API works only for you and is never shown to anyone else.",
         reply_markup={"inline_keyboard": rows}, message_id=message_id)
 
 def send_myai_detail(chat_id, user_id, name, message_id=None):
@@ -507,7 +507,7 @@ def handle_admin_text(msg):
     step = st.get("step")
     if step == "freelimit":
         if not text.isdigit():
-            send(chat_id, "❌ Sirf number bhejo:"); return True
+            send(chat_id, "❌ Send a number only:"); return True
         set_cfg("free_limit", int(text)); clear_state(user_id)
         send(chat_id, f"✅ Free limit set: {text} prompts"); send_admin_panel(chat_id); return True
     if step == "channel":
@@ -517,7 +517,7 @@ def handle_admin_text(msg):
         send_admin_panel(chat_id); return True
     if step == "sysprompt":
         if len(text) < 5:
-            send(chat_id, "❌ Prompt bahut chhota hai. Dobara bhejo ya /cancel:")
+            send(chat_id, "❌ Prompt is too short. Send again or /cancel:")
             return True
         set_system_prompt(text)
         clear_state(user_id)
@@ -526,10 +526,10 @@ def handle_admin_text(msg):
         return True
     if step == "name":
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,30}", text):
-            send(chat_id, "❌ Name me sirf letters, numbers, - aur _ chalenge (max 30). Dobara bhejo:")
+            send(chat_id, "❌ Name can contain only letters, numbers, - and _ (max 30). Send again:")
             return True
         if apis.find_one({"name": text}):
-            send(chat_id, f"❌ '{text}' naam ki API pehle se hai. Dusra naam bhejo, jaise {text}2:")
+            send(chat_id, f"❌ '{text}' API already exists. Send a different name, like {text}2:")
             return True
         set_state(user_id, step="base_url", name=text)
         send(chat_id,
@@ -541,7 +541,7 @@ def handle_admin_text(msg):
     if step == "base_url":
         base = normalize_base(text)
         if not base.startswith(("http://", "https://")):
-            send(chat_id, "❌ Base URL https:// se shuru hona chahiye. Dobara bhejo:")
+            send(chat_id, "❌ Base URL must start with https://. Send again:")
             return True
         set_state(user_id, step="api_key", base_url=base)
         send(chat_id,
@@ -559,8 +559,8 @@ def handle_admin_text(msg):
         else:
             set_state(user_id, step="manual_model", models=[])
             send(chat_id,
-                 f"⚠️ Models fetch nahi hue: {err}\n\n"
-                 "➕ Add API Provider (4/4)\nModel ka exact naam type karke bhejo, "
+                 f"⚠️ Could not fetch models: {err}\n\n"
+                 "➕ Add API Provider (4/4)\nType the exact model name, "
                  "main test karke save karunga.")
         return True
     if step == "manual_model":
@@ -658,46 +658,9 @@ STRINGS = {
   "member": "✅ Channel member — unlimited chat",
   "free_used": "🎁 Free prompts: {used}/{limit} used",
  },
- "hi": {
-  "welcome": "👋 **स्वागत है, {name}!**\n\n🤖 **Uncensored AI** — आपका पर्सनल AI असिस्टेंट, सीधे Telegram पर।\n\n✨ **मैं क्या कर सकता हूँ:**\n• 💬 किसी भी सवाल का जवाब — English, Hindi या Hinglish\n• 🧠 हमारी बातचीत याद रखता हूँ\n• 📷 फोटो भेजो, देखकर बताऊँगा\n• 📄 फाइल (.txt) भेजो, सारांश दूँगा\n• ⚡ स्ट्रीमिंग जवाब — जवाब टाइप होते हुए दिखेगा\n\n👇 बस अपना सवाल लिखकर भेज दो!",
-  "help": "❓ **मदद — Uncensored AI**\n\n💬 **चैट:** बस मैसेज लिखो, AI जवाब देगा।\n📷 **फोटो:** फोटो भेजो, कैप्शन में सवाल लिख सकते हो।\n📄 **फाइल:** .txt/.md फाइल भेजो, सारांश मिलेगा।\n🔍 **इनलाइन:** किसी भी चैट में `@aihackurbot सवाल` लिखो।\n\n⌨️ **कमांड:**\n/start — स्वागत मेनू\n/settings — जवाब की भाषा\n/me — आपकी प्रोफ़ाइल और मुफ़्त सीमा\n/export — चैट हिस्ट्री डाउनलोड\n/reset — चैट हिस्ट्री साफ़ करें\n/help — यह मदद",
-  "join": "🔒 आपकी मुफ़्त सीमा खत्म हो गई ({limit} प्रॉम्प्ट)।\n\nबातचीत जारी रखने के लिए हमारा चैनल जॉइन करो:\n📢 {channel}\n\nजॉइन करने के बाद ✅ I Joined बटन दबाओ।",
-  "joined_ok": "✅ स्वागत है! अब असीमित चैट कर सकते हो। मैसेज भेजो 👇",
-  "chat_start": "💬 **चलिए शुरू करते हैं!**\n\nअपना सवाल लिखकर भेजो — मैं तुरंत जवाब दूँगा। 👇",
-  "banned": "🚫 आपको इस बॉट के उपयोग से प्रतिबंधित किया गया है।",
-  "maintenance": "🔧 बॉट रखरखाव में है, थोड़ी देर बाद फिर कोशिश करो।",
-  "flood": "⏳ थोड़ा धीरे करो, 2 सेकंड रुककर भेजो।",
-  "cleared": "🧹 हिस्ट्री साफ़ हो गई",
-  "empty_hist": "📭 आपकी हिस्ट्री खाली है।",
-  "photo_fail": "⚠️ फोटो समझ नहीं आया — वर्तमान मॉडल विज़न सपोर्ट नहीं करता होगा।",
-  "file_type": "📄 केवल .txt / .md फाइल भेज सकते हो।",
-  "file_big": "📄 फाइल बहुत बड़ी है (अधिकतम 200KB)।",
-  "member": "✅ चैनल सदस्य — असीमित चैट",
-  "free_used": "🎁 मुफ़्त प्रॉम्प्ट: {used}/{limit} उपयोग हुए",
- },
- "hinglish": {
-  "welcome": "👋 **Welcome, {name}!**\n\n🤖 **Uncensored AI** — tumhara personal AI assistant, seedha Telegram par.\n\n✨ **Kya kar sakta hoon:**\n• 💬 Kisi bhi sawal ka jawab — English, Hindi ya Hinglish\n• 🧠 Tumhari baat-cheet yaad rakhta hoon\n• 📷 Photo bhejo, dekh kar bataunga\n• 📄 File (.txt) bhejo, summary dunga\n• ⚡ Streaming reply — jawab type hote hue dikhega\n\n👇 Bas apna sawal likh kar bhej do!",
-  "help": "❓ **Help — Uncensored AI**\n\n💬 **Chat:** Bas message likho, AI jawab dega.\n📷 **Photo:** Photo bhejo, caption me sawal likh sakte ho.\n📄 **File:** .txt/.md file bhejo, summary milega.\n🔍 **Inline:** Kisi bhi chat me `@aihackurbot sawal` likho.\n\n⌨️ **Commands:**\n/start — Welcome menu\n/settings — Reply language\n/me — Apni profile aur free limit\n/export — Chat history download\n/reset — Chat history clear\n/help — Ye help",
-  "join": "🔒 Free limit khatam ho gayi ({limit} prompts).\n\nConversation continue rakhne ke liye hamara channel join karo:\n📢 {channel}\n\nJoin karne ke baad ✅ I Joined button dabao.",
-  "joined_ok": "✅ Welcome! Ab unlimited chat kar sakte ho. Message bhejo 👇",
-  "chat_start": "💬 **Chalo shuru karte hain!**\n\nApna sawal likh kar bhej do — main turant jawab dunga. 👇",
-  "banned": "🚫 Tum is bot se banned ho.",
-  "maintenance": "🔧 Bot maintenance me hai, thodi der baad try karo.",
-  "flood": "⏳ Thoda slow karo, 2 second ruk kar bhejo.",
-  "cleared": "🧹 History clear ho gayi",
-  "empty_hist": "📭 History khali hai.",
-  "photo_fail": "⚠️ Photo samajh nahi aaya — current model vision support nahi karta hoga.",
-  "file_type": "📄 Sirf .txt / .md file bhej sakte ho.",
-  "file_big": "📄 File bahut badi hai (max 200KB).",
-  "member": "✅ Channel member — unlimited chat",
-  "free_used": "🎁 Free prompts: {used}/{limit} use hue",
- },
 }
 def tr(user_id, key, **kw):
-    lang = user_lang(user_id)
-    if lang not in STRINGS:
-        lang = "en"
-    return STRINGS[lang][key].format(**kw)
+    return STRINGS["en"][key].format(**kw)  # bot UI is always English
 
 def send_join(chat_id, user_id=None):
     send(chat_id, tr(user_id, "join", limit=free_limit(), channel=channel_name()),
@@ -748,7 +711,7 @@ def handle(msg):
         if st.get("step") == "sysprompt":
             doc = msg["document"]
             if not doc.get("file_name", "").lower().endswith(".txt"):
-                send(chat_id, "❌ Sirf .txt file bhejo system prompt ke liye.")
+                send(chat_id, "❌ Send a .txt file only for the system prompt.")
                 return
             try:
                 f = tg("getFile", file_id=doc["file_id"])["result"]
@@ -762,7 +725,7 @@ def handle(msg):
                 send(chat_id, f"✅ System prompt .txt file se updated ({len(content)} chars).")
                 send_sysprompt(chat_id)
             except Exception as e:
-                send(chat_id, f"❌ File read nahi hui: {str(e)[:200]}")
+                send(chat_id, f"❌ Could not read the file: {str(e)[:200]}")
             return
     if msg.get("photo") and user_id:
         caption = (msg.get("caption") or "Is photo me kya hai? Detail me batao.").strip()
@@ -849,7 +812,7 @@ def handle(msg):
                 if not ai_stream(chat_id, user_id, transcript):
                     send(chat_id, ai_reply(user_id, transcript))
             else:
-                send(chat_id, "⚠️ Voice samajh nahi aaya — admin ko ek audio/whisper model add karke ⭐ Audio default set karna hoga.")
+                send(chat_id, "⚠️ Could not understand the voice — the admin needs to add an audio/Whisper model and set it as the ⭐ Audio default.")
         except Exception as e:
             send(chat_id, f"⚠️ Voice error: {str(e)[:150]}")
         return
@@ -934,7 +897,7 @@ def handle(msg):
             return send(chat_id, tr(user_id, "empty_hist"))
         data = "\n\n".join(f"{'You' if h['role']=='user' else 'AI'}: {h['content']}" for h in hist)
         import io
-        requests.post(f"{TG}/sendDocument", data={"chat_id": chat_id, "caption": "📄 Tumhari chat history"},
+        requests.post(f"{TG}/sendDocument", data={"chat_id": chat_id, "caption": "📄 Your chat history"},
             files={"document": ("chat-history.txt", io.BytesIO(data.encode()), "text/plain")}, timeout=30)
         return
     if text.startswith("/reset"):
@@ -943,7 +906,7 @@ def handle(msg):
     if text.startswith("/") and user_id == ADMIN_ID:
         return admin_cmd(chat_id, text)
     if text.startswith("/"):
-        return send(chat_id, "❓ Unknown command. /help dekho.")
+        return send(chat_id, "❓ Unknown command. See /help.")
     if handle_myai_text(msg):
         return
     if user_id == ADMIN_ID and handle_admin_text(msg):
@@ -980,7 +943,7 @@ def send_myai_picker(chat_id, user_id, page=0, message_id=None):
     if page < pages - 1: nav.append({"text": "Next ➡️", "callback_data": f"myai:page:{page+1}"})
     if nav: rows.append(nav)
     rows.append([{"text": "✍️ Type model manually", "callback_data": "myai:manual"}])
-    edit_or_send(chat_id, f"🤖 Model choose karo ({len(models)} models, page {page+1}/{pages})",
+    edit_or_send(chat_id, f"🤖 Choose a model ({len(models)} models, page {page+1}/{pages})",
                  reply_markup={"inline_keyboard": rows}, message_id=message_id)
 
 def finish_myai(chat_id, user_id, model, message_id=None):
@@ -988,14 +951,14 @@ def finish_myai(chat_id, user_id, model, message_id=None):
     edit_or_send(chat_id, f"🧪 Testing '{model}'…", message_id=message_id)
     ok, detail = test_api(st["base_url"], st["api_key"], model)
     if not ok:
-        return edit_or_send(chat_id, f"❌ Test failed:\n{detail}\n\nDusra model choose karo ya /cancel",
+        return edit_or_send(chat_id, f"❌ Test failed:\n{detail}\n\nChoose another model or /cancel",
                             message_id=message_id)
     user_apis.update_one({"user_id": user_id, "name": st["name"]},
         {"$set": {"user_id": user_id, "name": st["name"], "base_url": st["base_url"],
                   "api_key": st["api_key"], "model": model, "caps": detect_caps(model),
                   "enabled": True}}, upsert=True)
     clear_state(user_id)
-    send(chat_id, f"✅ Tumhari API '{st['name']}' lag gayi! Ab tumhari chat tumhare model par chalegi, bina limit.")
+    send(chat_id, f"✅ Your API '{st['name']}' is connected! Your chat will now run on your model, without limits.")
     send_myai_detail(chat_id, user_id, st["name"])
 
 def handle_myai_text(msg):
@@ -1007,16 +970,16 @@ def handle_myai_text(msg):
     step = st["step"]
     if step == "myai_name":
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,30}", text):
-            send(chat_id, "❌ Naam me sirf letters, numbers, - aur _ (max 30):"); return True
+            send(chat_id, "❌ Name can contain only letters, numbers, - and _ (max 30):"); return True
         set_state(user_id, step="myai_base", name=text)
-        send(chat_id, "➕ Add My API (2/4)\n\nBase URL bhejo (OpenAI-compatible).\nExample: https://api.openai.com/v1")
+        send(chat_id, "➕ Add My API (2/4)\n\nSend the base URL (OpenAI-compatible).\nExample: https://api.openai.com/v1")
         return True
     if step == "myai_base":
         base = normalize_base(text)
         if not base.startswith(("http://", "https://")):
-            send(chat_id, "❌ Base URL https:// se shuru hona chahiye:"); return True
+            send(chat_id, "❌ Base URL must start with https://:"); return True
         set_state(user_id, step="myai_key", base_url=base)
-        send(chat_id, "➕ Add My API (3/4)\n\nApni API key bhejo. Key wala message main delete kar dunga.")
+        send(chat_id, "➕ Add My API (3/4)\n\nSend your API key. I will delete the message containing the key.")
         return True
     if step == "myai_key":
         tg("deleteMessage", chat_id=chat_id, message_id=msg["message_id"])
@@ -1024,7 +987,7 @@ def handle_myai_text(msg):
         models, err = fetch_models(st["base_url"], text)
         if not models:
             set_state(user_id, step="myai_model")
-            send(chat_id, f"➕ Add My API (4/4)\n\nModels fetch nahi hue ({err}). Model naam type karke bhejo:")
+            send(chat_id, f"➕ Add My API (4/4)\n\nCould not fetch models ({err}). Type the model name:")
             return True
         set_state(user_id, models=models, page=0)
         send_myai_picker(chat_id, user_id, 0)
@@ -1074,7 +1037,7 @@ def handle_callback(cb):
         member = "✅ Channel member — unlimited chat" if user_id == ADMIN_ID or is_member(user_id) else f"🎁 Free prompts: {u.get('prompt_count',0)}/{free_limit()} use hue"
         return edit_or_send(chat_id,
             f"👤 **My Profile**\n\n"
-            f"• Naam: {u.get('name','')}\n• ID: `{user_id}`\n"
+            f"• Name: {u.get('name','')}\n• ID: `{user_id}`\n"
             f"• 🌐 Language: {LANGUAGES.get(user_lang(user_id),('English',))[0]}\n"
             f"• {member}\n"
             f"• 💬 Saved messages: {history.count_documents({'user_id': user_id})}",
@@ -1088,7 +1051,7 @@ def handle_callback(cb):
         parts = data.split(":", 2); action = parts[1]; arg = parts[2] if len(parts) > 2 else ""
         if action == "add":
             set_state(user_id, step="myai_name")
-            return edit_or_send(chat_id, "➕ Add My API (1/4)\n\nAPI ka naam bhejo, jaise: myapi", message_id=mid)
+            return edit_or_send(chat_id, "➕ Add My API (1/4)\n\nSend a name for your API, e.g. myapi", message_id=mid)
         if action == "api":
             return send_myai_detail(chat_id, user_id, arg, message_id=mid)
         if action == "toggle":
@@ -1110,7 +1073,7 @@ def handle_callback(cb):
             a = user_apis.find_one({"user_id": user_id, "name": arg})
             models, err = fetch_models(a["base_url"], a["api_key"]) if a else ([], "not found")
             if not models:
-                return edit_or_send(chat_id, f"❌ Models fetch nahi hue: {err}\nModel naam type karke bhejo:",
+                return edit_or_send(chat_id, f"❌ Could not fetch models: {err}\nType the model name:",
                     message_id=mid) or set_state(user_id, step="myai_model", name=arg)
             set_state(user_id, step="myai_pick", name=arg, models=models, page=0)
             return send_myai_picker(chat_id, user_id, 0, message_id=mid)
@@ -1121,7 +1084,7 @@ def handle_callback(cb):
             return finish_myai(chat_id, user_id, model, message_id=mid)
         if action == "manual":
             set_state(user_id, step="myai_model", name=get_state(user_id).get("name"))
-            return edit_or_send(chat_id, "✍️ Model naam type karke bhejo:", message_id=mid)
+            return edit_or_send(chat_id, "✍️ Type the model name:", message_id=mid)
         return
     if data == "settings":
         tg("answerCallbackQuery", callback_query_id=cb["id"])
@@ -1154,7 +1117,7 @@ def handle_callback(cb):
             send_api_list(chat_id, message_id=mid)
         elif action == "clearall":
             edit_or_send(chat_id,
-                f"🧹 Sab users ki chat history delete kar dun?\nMessages: {history.count_documents({})}\nYe wapas nahi aayega.",
+                f"🧹 Delete chat history for ALL users?\nMessages: {history.count_documents({})}\nThis cannot be undone.",
                 reply_markup={"inline_keyboard": [[
                     {"text": "✅ Yes, clear all", "callback_data": "adm:clearallok"},
                     {"text": "❌ No", "callback_data": "adm:panel"}]]},
@@ -1180,11 +1143,11 @@ def handle_callback(cb):
                 message_id=mid)
         elif action == "freelimit":
             set_state(user_id, step="freelimit")
-            edit_or_send(chat_id, f"🎁 Current free limit: {free_limit()} prompts\nNaya number bhejo (0 = pehle prompt se join mangega):",
+            edit_or_send(chat_id, f"🎁 Current free limit: {free_limit()} prompts\nSend a new number (0 = join required from the first prompt):",
                 message_id=mid)
         elif action == "channel":
             set_state(user_id, step="channel")
-            edit_or_send(chat_id, f"📢 Current channel: {channel_name()}\nNaya channel username bhejo, jaise @rkgamersbgmi",
+            edit_or_send(chat_id, f"📢 Current channel: {channel_name()}\nSend the new channel username, e.g. @rkgamersbgmi",
                 message_id=mid)
         elif action == "cap":
             nm, cap = arg.rsplit(":", 1)
@@ -1204,7 +1167,7 @@ def handle_callback(cb):
             clear_state(user_id)
             set_state(user_id, step="sysprompt")
             edit_or_send(chat_id,
-                "✏️ Naya system prompt bhejo:\n\n"
+                "✏️ Send the new system prompt:\n\n"
                 "• Direct text message me likh kar, ya\n"
                 "• .txt file attach karke\n\n"
                 "/cancel to stop.",
@@ -1245,7 +1208,7 @@ def handle_callback(cb):
                     send_model_picker(chat_id, user_id, 0, message_id=mid)
                 else:
                     set_state(user_id, step="manual_model", models=[])
-                    edit_or_send(chat_id, f"⚠️ Models fetch nahi hue: {err}\n\nModel ka exact naam type karke bhejo:", message_id=mid)
+                    edit_or_send(chat_id, f"⚠️ Could not fetch models: {err}\n\nType the exact model name:", message_id=mid)
         elif action == "page":
             send_model_picker(chat_id, user_id, int(arg), message_id=mid)
         elif action == "model":
@@ -1258,7 +1221,7 @@ def handle_callback(cb):
                 edit_or_send(chat_id, "❌ Session expired. Start again from /admin", message_id=mid)
         elif action == "manualmodel":
             set_state(user_id, step="manual_model")
-            edit_or_send(chat_id, "✍️ Model ka exact naam type karke bhejo, main test karke save karunga:", message_id=mid)
+            edit_or_send(chat_id, "✍️ Type the exact model name, main test karke save karunga:", message_id=mid)
         elif action == "toggle":
             a = apis.find_one({"name": arg})
             if a:
@@ -1275,7 +1238,7 @@ def handle_callback(cb):
                     apis.update_one({"name": neighbor["name"]}, {"$set": {"priority": a["priority"]}})
                 send_api_list(chat_id, message_id=mid)
         elif action == "del":
-            edit_or_send(chat_id, f"🗑 Delete API '{arg}'? Ye wapas nahi aayegi.",
+            edit_or_send(chat_id, f"🗑 Delete API '{arg}'? This cannot be undone.",
                  reply_markup={"inline_keyboard": [[
                      {"text": "✅ Yes, delete", "callback_data": f"adm:delok:{arg}"},
                      {"text": "❌ No", "callback_data": f"adm:api:{arg}"}]]}, message_id=mid)
