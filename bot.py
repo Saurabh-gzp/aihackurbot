@@ -64,14 +64,37 @@ def tg(method, **kw):
 
 def md_to_html(text):
     t = html.escape(text)
+    stash = []
+    def keep(html_frag):
+        stash.append(html_frag)
+        return f"\x00{len(stash)-1}\x00"
+    # Code first, stashed away so ** / * / links inside code stay literal
     t = re.sub(r"```[ \t]*(\w*)[ \t]*\n?(.*?)```",
-               lambda m: f'<pre><code class="language-{m.group(1) or "text"}">{m.group(2).strip()}</code></pre>',
+               lambda m: keep(f'<pre><code class="language-{m.group(1) or "text"}">{m.group(2).strip()}</code></pre>'),
                t, flags=re.S)
-    t = re.sub(r"`([^`\n]+)`", r"<code>\1</code>", t)
+    t = re.sub(r"`([^`\n]+)`", lambda m: keep(f"<code>{m.group(1)}</code>"), t)
+    t = re.sub(r"\[([^\]\n]+)\]\((https?://[^\s)]+)\)",
+               lambda m: f'<a href="{m.group(2)}">{m.group(1)}</a>', t)
     t = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", t, flags=re.S)
+    t = re.sub(r"~~([^~\n]+)~~", r"<s>\1</s>", t)
     t = re.sub(r"(?<!\w)\*([^\*\n]+)\*(?!\w)", r"<i>\1</i>", t)
-    t = re.sub(r"^#{1,6} (.+)$", r"<b>\1</b>", t, flags=re.M)
-    return t
+    t = re.sub(r"^#{1,6} (.+?)\s*#*$", r"<b>\1</b>", t, flags=re.M)
+    t = re.sub(r"^&gt; (.+)$", r"<blockquote>\1</blockquote>", t, flags=re.M)
+    return re.sub(r"\x00(\d+)\x00", lambda m: stash[int(m.group(1))], t)
+
+def split_chunks(text, limit=3900):
+    """Split on paragraph/line/word boundaries instead of mid-word."""
+    chunks, rest = [], text
+    while len(rest) > limit:
+        cut = max(rest.rfind("\n\n", 0, limit), rest.rfind("\n", 0, limit),
+                  rest.rfind(" ", 0, limit))
+        if cut < limit // 2:
+            cut = limit
+        chunks.append(rest[:cut].rstrip())
+        rest = rest[cut:].lstrip("\n ")
+    if rest:
+        chunks.append(rest)
+    return chunks or [text]
 
 def send(chat_id, text, reply_markup=None):
     # Very long replies with code: send code as file, text summary in chat
@@ -89,8 +112,7 @@ def send(chat_id, text, reply_markup=None):
                 timeout=30)
         text = intro or "📄 Code file sent above 👆"
     last = None
-    for i in range(0, len(text), 4000):
-        chunk = text[i:i+4000]
+    for i, chunk in enumerate(split_chunks(text, 4000)):
         kw = {"chat_id": chat_id, "text": md_to_html(chunk), "parse_mode": "HTML",
               "link_preview_options": {"is_disabled": True}}
         if reply_markup and i == 0:
@@ -107,7 +129,7 @@ def deliver_reply(chat_id, question, reply, reply_markup=None):
     If it does not fit in one message, also send complete reply as .txt
     named from the first 4 words of the question."""
     import io
-    chunks = [reply[i:i+3900] for i in range(0, len(reply), 3900)] or [reply]
+    chunks = split_chunks(reply, 3900)
     for i, chunk in enumerate(chunks):
         label = f"📄 Part {i+1}/{len(chunks)}\n\n" if len(chunks) > 1 else ""
         kw = {"chat_id": chat_id, "text": md_to_html(label + chunk), "parse_mode": "HTML",
@@ -119,8 +141,10 @@ def deliver_reply(chat_id, question, reply, reply_markup=None):
             kw.pop("parse_mode"); kw["text"] = label + chunk
             tg("sendMessage", **kw)
     if len(reply) > 3900:
-        words = re.findall(r"[A-Za-z0-9']+", question or "")[:4]
-        fname = (" ".join(words) or "response") + ".md"
+        words = [re.sub(r'[/\\:*?"<>|\x00-\x1f]', "", w).strip(".,!?;()[]{}")
+                 for w in (question or "").split()]
+        words = [w for w in words if w][:4]
+        fname = ((" ".join(words) or "response")[:60].strip() or "response") + ".md"
         requests.post(f"{TG}/sendDocument",
             data={"chat_id": chat_id, "caption": "📄 Complete response"},
             files={"document": (fname, io.BytesIO(reply.encode()), "text/markdown")},
@@ -353,7 +377,10 @@ def ai_reply(user_id, text, hist_key=None, store=True):
         except Exception as e:
             last_err = f"{api['name']}: {str(e)[:200]}"
             print("API fail", last_err)
-    return "⚠️ " + last_err
+    print("all providers failed:", last_err)
+    if user_id == ADMIN_ID or has_own_api(user_id):
+        return "⚠️ " + last_err
+    return "⚠️ All AI providers are busy right now. Please try again in a moment."
 
 
 # ---------- Model capabilities & category defaults ----------
@@ -831,9 +858,9 @@ def free_limit(): return int(cfg("free_limit", FREE_PROMPTS))
 def channel_name(): return cfg("channel", CHANNEL)
 
 _member_cache = {}
-def is_member(user_id):
+def is_member(user_id, force=False):
     hit = _member_cache.get(user_id)
-    if hit and time.time() - hit[1] < 300:
+    if hit and not force and time.time() - hit[1] < 300:
         return hit[0]
     try:
         r = tg("getChatMember", chat_id=channel_name(), user_id=user_id)
@@ -1067,6 +1094,7 @@ def handle(msg):
         {"$set": {"user_id": user_id, "name": user.get("first_name", ""),
                   "username": user.get("username", "")}}, upsert=True)
     text = re.sub(r"^(/[A-Za-z_]+)@aihackurbot\b", r"\1", text, flags=re.I)
+    cmd0 = text.split()[0].lower() if text.split() else ""
     if text in ("⚙️ Settings", "🧹 Reset Chat", "❓ Help", "👑 Admin Panel"):
         if text == "⚙️ Settings":
             return send_settings(chat_id, user_id)
@@ -1078,7 +1106,7 @@ def handle(msg):
         if user_id == ADMIN_ID:
             return send_admin_panel(chat_id)
         return send(chat_id, "🔒 Owner only.")
-    if text.startswith("/start"):
+    if cmd0 == "/start":
         name = user.get("first_name", "friend")
         rows = [[{"text": "💬 Start Chatting", "callback_data": "chat", "style": "success"},
                  {"text": "❓ Help", "callback_data": "help", "style": "primary"}],
@@ -1090,7 +1118,7 @@ def handle(msg):
             rows.append([{"text": "👑 Admin Panel", "callback_data": "adm:panel", "style": "success"}])
         return send_rich(chat_id, tr(user_id, "welcome", name=name, limit=free_limit()),
                     reply_markup={"inline_keyboard": rows})
-    if text.startswith("/imagine"):
+    if cmd0 == "/imagine":
         prompt = text[len("/imagine"):].strip()
         if not prompt:
             return send(chat_id, "🖼 Usage: /imagine a cat in space")
@@ -1123,7 +1151,7 @@ def handle(msg):
             except Exception:
                 continue
         return send(chat_id, "⚠️ Image model not set. Admin: add an image API and set ⭐ Image Gen default.")
-    if text.startswith("/speak"):
+    if cmd0 == "/speak":
         prompt = text[len("/speak"):].strip()
         if not prompt:
             return send(chat_id, "🔊 Usage: /speak hello, how are you")
@@ -1152,16 +1180,16 @@ def handle(msg):
             except Exception:
                 continue
         return send(chat_id, "⚠️ Voice model not set. Admin: add a TTS API and set ⭐ Voice Gen default.")
-    if text.startswith("/help"):
+    if cmd0 == "/help":
         return send_help(chat_id, user_id)
-    if text.startswith(("/settings", "/language", "/lang")):
+    if cmd0 in ("/settings", "/language", "/lang"):
         return send_settings(chat_id, user_id)
-    if text.startswith("/me"):
+    if cmd0 == "/me":
         u = users.find_one({"user_id": user_id}) or {}
         member = tr(user_id, "member") if unlimited(user_id) else tr(
             user_id, "free_used", used=u.get("prompt_count", 0), limit=free_limit())
         return send(chat_id, f"👤 {u.get('name','')}\nID: {user_id}\n🌐 Language: {LANGUAGES.get(user_lang(user_id),('English',))[0]}\n{member}\n💬 Saved messages: {history.count_documents({'user_id': user_id})}")
-    if text.startswith("/export"):
+    if cmd0 == "/export":
         if msg["chat"].get("type") != "private":
             return send(chat_id, "🔒 Chat export is private — send /export in a direct chat with me.")
         hist = list(history.find({"user_id": user_id},
@@ -1173,7 +1201,7 @@ def handle(msg):
         requests.post(f"{TG}/sendDocument", data={"chat_id": chat_id, "caption": "📄 Your chat history"},
             files={"document": ("chat-history.md", io.BytesIO(data.encode()), "text/markdown")}, timeout=30)
         return
-    if text.startswith("/reset"):
+    if cmd0 == "/reset":
         history.delete_many({"user_id": hist_key})
         return send(chat_id, tr(user_id, "cleared"))
     if text.startswith("/") and user_id == ADMIN_ID:
@@ -1298,7 +1326,7 @@ def handle_callback(cb):
         tg("answerCallbackQuery", callback_query_id=cb["id"])
         uid = cb.get("from", {}).get("id")
         cid = cb["message"]["chat"]["id"]
-        if is_member(uid):
+        if is_member(uid, force=True):
             send(cid, tr(uid, "joined_ok"))
         else:
             send_join(cid, uid)
@@ -1391,7 +1419,7 @@ def handle_callback(cb):
                          {"$set": {"user_id": user_id, "lang": code}}, upsert=True)
         label = LANGUAGES[code][0]
         tg("answerCallbackQuery", callback_query_id=cb["id"], text=f"Language set to {label}")
-        send_settings(chat_id, user_id, message_id=msg.get("message_id"))
+        return send_settings(chat_id, user_id, message_id=msg.get("message_id"))
     if data.startswith("adm:"):
         if user_id != ADMIN_ID:
             return tg("answerCallbackQuery", callback_query_id=cb["id"],
@@ -1508,7 +1536,7 @@ def handle_callback(cb):
         elif action == "model":
             st = get_state(user_id)
             models = st.get("models", [])
-            idx = int(arg)
+            idx = int(arg) if arg.isdigit() else -1
             if 0 <= idx < len(models):
                 finish_model_choice(chat_id, user_id, models[idx], message_id=mid)
             else:
@@ -1598,6 +1626,15 @@ def health_server():
     HTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), H).serve_forever()
 
 def main():
+    for coll, keys, uniq in ((history, [("user_id", 1), ("ts", 1)], False),
+                             (users, [("user_id", 1)], True),
+                             (apis, [("name", 1)], True),
+                             (user_apis, [("user_id", 1), ("name", 1)], True),
+                             (allowed_chats, [("chat_id", 1)], True)):
+        try:
+            coll.create_index(keys, unique=uniq)
+        except Exception as e:
+            print("index skip", coll.name, str(e)[:100])
     threading.Thread(target=health_server, daemon=True).start()
     tg("setMyCommands", commands=[
         {"command": "start", "description": "Start / main menu"},
