@@ -265,6 +265,7 @@ def extract_delta(payload):
     return content, reason
 
 STOPPED = set()
+_rr = 0
 
 def ai_stream(chat_id, user_id, text, hist_key=None):
     """Stream reply via sendMessageDraft (Bot API 9.5), fallback to normal send.
@@ -275,7 +276,7 @@ def ai_stream(chat_id, user_id, text, hist_key=None):
     msgs = [{"role": "system", "content": system_prompt(user_lang(user_id))}]
     msgs += [{"role": h["role"], "content": h["content"]} for h in hist]
     msgs.append({"role": "user", "content": text})
-    draft_id = int(time.time() * 1000) % 2000000000
+    draft_id = (int(time.time() * 1000) * 1000 + user_id % 1000) % 2000000000
     STOPPED.discard(draft_id)
     tg("sendMessageDraft", chat_id=chat_id, draft_id=draft_id, text="", can_stop=True)
     def finish(reply):
@@ -298,6 +299,7 @@ def ai_stream(chat_id, user_id, text, hist_key=None):
                 json={"model": api["model"], "messages": fit_history(list(msgs), api.get("context_length")), "stream": True},
                 timeout=180, stream=True) as r:
                 if r.status_code != 200:
+                    print("provider", api.get("name"), "HTTP", r.status_code, r.text[:150], flush=True)
                     continue
                 full, last_push = "", 0
                 for line in r.iter_lines():
@@ -430,6 +432,12 @@ def ordered_apis(cap="text", user_id=None):
     capable = [a for a in all_apis if cap in api_caps(a)]
     pool = capable or all_apis
     pool.sort(key=lambda a: (0 if a["name"] == default else 1, a["priority"]))
+    # round-robin: rotate same-priority-group APIs so many keys of one provider
+    # share load instead of the first key eating every request (rate limits)
+    if len(pool) > 1 and not default:
+        global _rr
+        _rr = (_rr + 1) % len(pool)
+        pool = pool[_rr:] + pool[:_rr]
     return pool
 
 def split_thinking(text):
