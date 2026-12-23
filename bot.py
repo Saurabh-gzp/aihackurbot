@@ -1410,7 +1410,7 @@ def _stamp_attempts(attempts, req_id):
     return attempts
 
 def _build_attempts(all_docs, visible, cap, pref=None, default_name=None,
-                    rr=0, req_id=0):
+                    rr=0, req_id=0, pref_purpose=None):
     """Attempt list, provider by provider (switching provider is LAST):
     for each provider, primary model first, then ALL its other visible
     models, each with a bounded rotating slice of its keys
@@ -1449,6 +1449,12 @@ def _build_attempts(all_docs, visible, cap, pref=None, default_name=None,
         return primary, vis_by_base.get(base, [])
 
     def model_purpose(base, model):
+        # pref_purpose: owner-starred default image model keeps purpose
+        # "image" even when hidden from users (purpose override lives on
+        # the visible entry, so hiding the model would otherwise lose it
+        # and name-based detect may say "chat").
+        if pref_purpose and pref and (base, model) == pref:
+            return pref_purpose
         return purpose_by.get((base, model)) or detect_purpose(model)
 
     def model_ok(base, model):
@@ -1548,37 +1554,49 @@ def ordered_apis(cap="text", user_id=None):
     all_docs = list(apis.find({"enabled": True}).sort("priority", 1))
     if not all_docs:
         return []
-    pref = None
-    if user_id:
+    def _doc_base(base):
+        """Stored base -> exact enabled-provider base_url (slash-tolerant),
+        or None when that provider is OFF/deleted."""
+        b = (base or "").rstrip("/")
+        return next((a["base_url"] for a in all_docs
+                     if a["base_url"].rstrip("/") == b), None)
+    pref, pref_purpose = None, None
+    if cap == "image":
+        # Owner-starred default image model (base|model in config) is
+        # tried FIRST for /create + edit, regardless of the user's model
+        # selection and regardless of whether the model is shown to
+        # users. Only requirement: its provider is ON. (Previously this
+        # required a visible_models entry with purpose=image, so hiding
+        # the model silently broke /create with "No image model…".)
+        raw_def = cfg("default_image_model") or ""
+        if "|" in raw_def:
+            dbase, dmodel = raw_def.rsplit("|", 1)
+            real_base = _doc_base(dbase)
+            if real_base and dmodel:
+                pref, pref_purpose = (real_base, dmodel), "image"
+    if user_id and not pref:
         raw = (users.find_one({"user_id": user_id}, {"model_pref": 1})
                or {}).get("model_pref")
         if raw and "|" in raw:
             pbase, pmodel = raw.rsplit("|", 1)
+            pbase = _doc_base(pbase) or pbase
             # hidden/disabled/deleted pref silently = auto, EXCEPT the
             # owner may select any model of an ON provider (🔒 hidden
             # included); all_docs only holds enabled providers.
             entry = next((e for e in visible_models()
-                          if e["base"] == pbase and e["model"] == pmodel), None)
+                          if e["base"].rstrip("/") == pbase.rstrip("/")
+                          and e["model"] == pmodel), None)
             purpose = None
             if entry:
                 purpose = entry.get("purpose") or detect_purpose(pmodel)
-            elif user_id == ADMIN_ID and any(
-                    a["base_url"] == pbase for a in all_docs):
+            elif user_id == ADMIN_ID and _doc_base(pbase):
                 purpose = detect_purpose(pmodel)
             if purpose and purpose_allows(purpose, detect_caps(pmodel), cap):
                 pref = (pbase, pmodel)
-    if cap == "image" and not pref:
-        # owner-starred default image model (base|model in config)
-        raw_def = cfg("default_image_model") or ""
-        if "|" in raw_def:
-            dbase, dmodel = raw_def.rsplit("|", 1)
-            if any(e["base"] == dbase and e["model"] == dmodel
-                   and (e.get("purpose") or detect_purpose(dmodel)) == "image"
-                   for e in visible_models()):
-                pref = (dbase, dmodel)
     _rr += 1
     return _build_attempts(all_docs, visible_models(), cap, pref=pref,
-                           default_name=default, rr=_rr, req_id=req_id)
+                           default_name=default, rr=_rr, req_id=req_id,
+                           pref_purpose=pref_purpose)
 
 def split_thinking(text):
     """Return (thinking, main). Thinking shown live in quote, never stored."""
@@ -2780,8 +2798,14 @@ def image_model_available(user_id=None):
     pref = user_pref_entry(user_id) if user_id else None
     if pref and pref["purpose"] == "image":
         return True
-    if cfg("default_image_model"):
-        return True
+    raw_def = cfg("default_image_model") or ""
+    if "|" in raw_def:
+        # starred default counts even when hidden from users, but only
+        # while its provider is ON (matches ordered_apis routing)
+        dbase = raw_def.rsplit("|", 1)[0].rstrip("/")
+        if any(a["base_url"].rstrip("/") == dbase
+               for a in apis.find({"enabled": True}, {"base_url": 1})):
+            return True
     if any(e["purpose"] == "image" for e in visible_model_entries()):
         return True
     return any(detect_purpose(a["model"]) == "image"
@@ -5394,7 +5418,7 @@ def health_server():
     from http.server import BaseHTTPRequestHandler, HTTPServer
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
-            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-create2")
+            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-createdefault")
         def log_message(self, *a): pass
     HTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), H).serve_forever()
 
