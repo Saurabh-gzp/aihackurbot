@@ -600,7 +600,7 @@ def _gen_release(user_id, token):
             if not slots:
                 _GEN_ACTIVE.pop(user_id, None)
 
-_GEN_CMDS = ("/speak",)
+_GEN_CMDS = ()
 def _is_generation_msg(msg, text):
     if (msg.get("photo") or msg.get("document") or msg.get("voice")
             or msg.get("audio") or msg.get("video") or msg.get("animation")
@@ -1942,7 +1942,7 @@ def count_prompt(user_id):
 STRINGS = {
  "en": {
   "welcome": "👋 **Welcome, {name}**\n\n🤖 **Uncensored AI**\nYour personal AI assistant on Telegram.\n\n💬 Chat  •  📷 Photos  •  📄 Files  •  🎙 Voice\n\nType your question below 👇",
-  "help": "❓ **Help**\n\n💬 **Chat** — type any question\n📷 **Photo/Video** — send with your question\n📄 **File** — send pdf/docx/txt/code for a summary\n🎙 **Voice** — send a voice message\n🔍 **Inline** — `@aihackurbot question` in any chat\n🔌 **My AI** — Settings → add your own API\n\n⌨️ /start  /settings  /me  /export  /reset\n🔊 /speak text",
+  "help": "❓ **Help**\n\n💬 **Chat** — type any question\n📷 **Photo/Video** — send with your question\n📄 **File** — send pdf/docx/txt/code for a summary\n🎙 **Voice** — send a voice message\n🔍 **Inline** — `@aihackurbot question` in any chat\n🔌 **My AI** — Settings → add your own API\n\n⌨️ /start  /settings  /me  /export  /reset",
   "join": "🔒 Your free limit is over ({limit} prompts).\n\nTo continue the conversation, join our channel:\n📢 {channel}\n\nAfter joining, tap the ✅ I Joined button.",
   "joined_ok": "✅ Welcome! You can chat unlimited now. Send your message 👇",
   "chat_start": "💬 **Let's get started!**\n\nType your question and send it — I'll reply right away. 👇",
@@ -2550,25 +2550,6 @@ def handle(msg):
             rows.append([{"text": "👑 Admin Panel", "callback_data": "adm:panel", "style": "success"}])
         return send_rich(chat_id, tr(user_id, "welcome", name=name, limit=free_limit()),
                     reply_markup={"inline_keyboard": rows})
-    if cmd0 == "/speak":
-        prompt = text[len("/speak"):].strip()
-        if not prompt:
-            return send(chat_id, "🔊 Usage: /speak hello, how are you")
-        if user_id != ADMIN_ID:
-            u = users.find_one({"user_id": user_id}) or {}
-            if u.get("banned"):
-                return send(chat_id, tr(user_id, "banned"))
-            if cfg("maintenance", False):
-                return send(chat_id, tr(user_id, "maintenance"))
-            if u.get("prompt_count", 0) >= free_limit() and not unlimited(user_id):
-                return send_join(chat_id, user_id)
-            count_prompt(user_id)
-        tg("sendChatAction", chat_id=chat_id, action="record_voice")
-        if not any("voice" in api_caps(a) for a in ordered_apis("voice", user_id)):
-            return send(chat_id, "⚠️ No voice API configured. Admin: add a TTS API and set ⭐ Voice Gen default.")
-        if not speak_text(chat_id, user_id, prompt):
-            return send(chat_id, "⚠️ Voice generation failed. Please try again in a moment.")
-        return
     if cmd0 == "/help":
         return send_help(chat_id, user_id)
     if cmd0 in ("/settings", "/language", "/lang"):
@@ -3267,7 +3248,7 @@ def health_server():
     from http.server import BaseHTTPRequestHandler, HTTPServer
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
-            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-noimagine")
+            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-nospeak")
         def log_message(self, *a): pass
     HTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), H).serve_forever()
 
@@ -3312,7 +3293,6 @@ def main():
         {"command": "me", "description": "My profile & limit"},
         {"command": "export", "description": "Download chat history"},
         {"command": "help", "description": "Help & features"},
-        {"command": "speak", "description": "Text to voice"},
     ])
     tg("setChatMenuButton", menu_button={"type": "commands"})
     print("setMySettings:", tg("setMySettings", supports_inline_queries=True, inline_query_placeholder="Ask AI anything...", supports_guest_queries=True))
