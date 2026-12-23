@@ -2185,6 +2185,182 @@ def send_sysprompt(chat_id, message_id=None):
             [{"text": "⬅️ Owner Panel", "callback_data": "adm:panel"}]]},
         message_id=message_id)
 
+
+# ---------- 🎨 Choose default image model (provider -> model / auto) ----------
+def _img_providers():
+    """Providers grouped by base_url, ON (enabled keys) first."""
+    groups, order = {}, []
+    for a in apis.find().sort("priority", 1):
+        base = a["base_url"]
+        if base not in groups:
+            groups[base] = []
+            order.append(base)
+        groups[base].append(a)
+    out = []
+    for base in order:
+        docs = groups[base]
+        out.append({"base": base, "docs": docs,
+                    "name": provider_name(docs[0]["name"]),
+                    "on": sum(1 for d in docs if d.get("enabled")),
+                    "total": len(docs)})
+    out.sort(key=lambda g: 0 if g["on"] else 1)  # stable: ON first
+    return out
+
+def _default_image_label():
+    """'Provider / model' of starred default, or '(not set)'."""
+    raw = cfg("default_image_model") or ""
+    if "|" not in raw:
+        return "(not set)"
+    base, model = raw.rsplit("|", 1)
+    doc = apis.find_one({"base_url": base}) or \
+        apis.find_one({"base_url": base.rstrip("/")}) or \
+        apis.find_one({"base_url": base.rstrip("/") + "/"})
+    prov = provider_name(doc["name"]) if doc else base
+    return f"{prov} / {model}"
+
+def set_default_image_model(base, model):
+    """Star base|model as default image model + purpose=image entry.
+    Works for models hidden from users (entry created if missing)."""
+    entries = visible_models()
+    entry = next((e for e in entries
+                  if e["base"] == base and e["model"] == model), None)
+    if entry:
+        entry["purpose"] = "image"
+    else:
+        entries.append({"base": base, "model": model, "display": model,
+                        "purpose": "image"})
+    save_visible_models(entries)
+    set_cfg("default_image_model", f"{base}|{model}")
+    doc = apis.find_one({"base_url": base, "enabled": True}) or \
+        apis.find_one({"base_url": base})
+    if doc:
+        set_cfg("default_image", doc["name"])
+    return doc
+
+# Known-good image models, best first (auto-choose ranking).
+_IMAGE_MODEL_RANK = ["sensenova-u1.6-lite", "sensenova-u1", "gpt-image",
+                     "nano-banana", "nanobanana", "flux", "seedream",
+                     "imagen", "dall", "ideogram", "recraft", "kontext",
+                     "qwen-image", "stable-diffusion", "sdxl", "image"]
+
+def pick_best_image_model(candidates):
+    """candidates: [{base, provider, model, purpose}] -> best or None.
+    Only image-purpose / known image models qualify."""
+    best, best_score = None, None
+    for i, c in enumerate(candidates):
+        m = (c.get("model") or "").lower()
+        rank = next((r for r, k in enumerate(_IMAGE_MODEL_RANK)
+                     if k in m), None)
+        if c.get("purpose") != "image" and rank is None:
+            continue
+        score = (rank if rank is not None else len(_IMAGE_MODEL_RANK), i)
+        if best_score is None or score < best_score:
+            best, best_score = c, score
+    return best
+
+def auto_choose_image_model():
+    """Scan ON providers' models, star the best image model.
+    Returns picked {base, provider, model} or None."""
+    candidates = []
+    shown = {(e["base"], e["model"]): e for e in visible_models()}
+    for g in _img_providers():
+        if not g["on"]:
+            continue
+        docs = [d for d in g["docs"] if d.get("enabled")] or g["docs"]
+        for m in provider_all_models(g["base"], docs):
+            e = shown.get((g["base"], m))
+            candidates.append({
+                "base": g["base"], "provider": g["name"], "model": m,
+                "purpose": e["purpose"] if e else detect_purpose(m)})
+    best = pick_best_image_model(candidates)
+    if best:
+        set_default_image_model(best["base"], best["model"])
+    return best
+
+def send_img_choose_provider(chat_id, user_id, message_id=None):
+    provs = _img_providers()
+    set_state(user_id, step="imgchoose",
+              img_bases=[g["base"] for g in provs])
+    if not provs:
+        return edit_or_send(chat_id, "❌ No API providers yet. Add one first.",
+            reply_markup={"inline_keyboard": [[
+                {"text": "⬅️ Image Settings", "callback_data": "adm:imgsys"}]]},
+            message_id=message_id)
+    rows = []
+    for i, g in enumerate(provs):
+        icon = "🟢 ON" if g["on"] else "🔴 OFF"
+        rows.append([{"text": f"{icon} {g['name']} • {g['on']}/{g['total']} keys"[:52],
+                      "callback_data": f"adm:imgprov:{i}"}])
+    rows.append([{"text": "🤖 Auto-choose best", "callback_data": "adm:imgauto",
+                  "style": "success"}])
+    rows.append([{"text": "⬅️ Image Settings", "callback_data": "adm:imgsys"}])
+    edit_or_send(chat_id,
+        "🎨 Choose Image Model\n\n"
+        f"⭐ Current: {_default_image_label()}\n\n"
+        "Pick a provider:",
+        reply_markup={"inline_keyboard": rows}, message_id=message_id)
+
+def send_img_choose_models(chat_id, user_id, idx, page=0, message_id=None):
+    st = get_state(user_id)
+    bases = st.get("img_bases") or []
+    if idx is not None:
+        if not (0 <= idx < len(bases)):
+            return edit_or_send(chat_id,
+                "❌ Session expired. Open Image Settings again.",
+                message_id=message_id)
+        base = bases[idx]
+        docs = list(apis.find({"base_url": base}).sort("priority", 1))
+        if not docs:
+            return edit_or_send(chat_id, "❌ Provider not found.",
+                                message_id=message_id)
+        edit_or_send(chat_id, f"🔍 Fetching models from {provider_name(docs[0]['name'])}…",
+                     message_id=message_id)
+        models = provider_all_models(base, docs)
+        set_state(user_id, step="imgchoose", img_base=base,
+                  img_models=models, img_page=page)
+    else:
+        base = st.get("img_base")
+        models = st.get("img_models") or []
+        if not base or not models:
+            return edit_or_send(chat_id,
+                "❌ Session expired. Open Image Settings again.",
+                message_id=message_id)
+        docs = list(apis.find({"base_url": base}).sort("priority", 1))
+    shown = {e["model"]: e for e in visible_models() if e["base"] == base}
+    default_img = cfg("default_image_model") or ""
+    pages = max(1, (len(models) + MODELS_PER_PAGE - 1) // MODELS_PER_PAGE)
+    page = min(max(page, 0), pages - 1)
+    set_state(user_id, img_page=page)
+    rows = []
+    for i, m in enumerate(models[page * MODELS_PER_PAGE:(page + 1) * MODELS_PER_PAGE],
+                          start=page * MODELS_PER_PAGE):
+        e = shown.get(m)
+        purpose = e["purpose"] if e else detect_purpose(m)
+        label = e["display"] if e else m
+        if e and e["display"] != m:
+            label = f"{e['display']} ({m})"
+        star = "⭐ " if default_img == f"{base}|{m}" else ""
+        lock = "" if e else "🔒 "
+        rows.append([{"text": f"{star}{lock}{PURPOSE_ICON[purpose]} {label}"[:52],
+                      "callback_data": f"adm:imgmodel:{i}"}])
+    nav = []
+    if page > 0:
+        nav.append({"text": "⬅️ Prev", "callback_data": f"adm:imgmpage:{page - 1}"})
+    if page < pages - 1:
+        nav.append({"text": "Next ➡️", "callback_data": f"adm:imgmpage:{page + 1}"})
+    if nav:
+        rows.append(nav)
+    rows.append([{"text": "⬅️ Providers", "callback_data": "adm:imgchoose"}])
+    prov = provider_name(docs[0]["name"]) if docs else base
+    on = any(d.get("enabled") for d in docs)
+    edit_or_send(chat_id,
+        f"🎨 {prov} ({'🟢 ON' if on else '🔴 OFF'}) — pick image model\n\n"
+        f"⭐ Current: {_default_image_label()}\n"
+        f"{len(models)} models • page {page + 1}/{pages}\n"
+        "Tap a model to make it the default image model "
+        "(🔒 = hidden from users, still works).",
+        reply_markup={"inline_keyboard": rows}, message_id=message_id)
+
 def send_image_sysprompt(chat_id, message_id=None):
     cur = get_image_system_prompt()
     preview = cur if len(cur) <= 1000 else cur[:1000] + f"\n… ({len(cur)} chars total, first {IMG_SYS_MAX} used)"
@@ -2204,6 +2380,7 @@ def send_image_sysprompt(chat_id, message_id=None):
         size_rows.append(row)
     edit_or_send(chat_id,
         "🎨 Image Settings\n\n"
+        f"⭐ Current: {_default_image_label()}\n"
         f"📐 Size: {size_label}\n"
         f"💧 Watermark: {'ON' if wm_on else 'OFF (no watermark)'}\n"
         f"✨ Prompt extend (provider prompt optimization): "
@@ -2224,7 +2401,11 @@ def send_image_sysprompt(chat_id, message_id=None):
         "image generation or trigger the safety filter. Keep OFF unless "
         "you really want it. Prepended text is capped at "
         f"{IMG_SYS_MAX} chars.",
-        reply_markup={"inline_keyboard": size_rows + [
+        reply_markup={"inline_keyboard": [
+            [{"text": "🎨 Choose Image Model", "callback_data": "adm:imgchoose",
+              "style": "primary"},
+             {"text": "🤖 Auto-choose", "callback_data": "adm:imgauto",
+              "style": "success"}]] + size_rows + [
             [{"text": f"{'✅' if wm_on else '⬜'} 💧 Watermark: "
                       f"{'ON' if wm_on else 'OFF'}",
               "callback_data": "adm:imgwatermark"},
@@ -4305,6 +4486,60 @@ def handle_callback(cb):
         elif action == "imgextend":
             set_cfg("image_prompt_extend", not image_prompt_extend_on())
             send_image_sysprompt(chat_id, message_id=mid)
+        elif action == "imgchoose":
+            send_img_choose_provider(chat_id, user_id, message_id=mid)
+        elif action == "imgprov":
+            send_img_choose_models(chat_id, user_id,
+                int(arg) if arg.isdigit() else -1, message_id=mid)
+        elif action == "imgmpage":
+            send_img_choose_models(chat_id, user_id, None,
+                page=int(arg) if arg.lstrip("-").isdigit() else 0,
+                message_id=mid)
+        elif action == "imgmodel":
+            st = get_state(user_id)
+            models = st.get("img_models") or []
+            base = st.get("img_base")
+            idx = int(arg) if arg.isdigit() else -1
+            if not (0 <= idx < len(models)) or not base:
+                edit_or_send(chat_id,
+                    "❌ Session expired. Open Image Settings again.",
+                    message_id=mid)
+            else:
+                set_default_image_model(base, models[idx])
+                edit_or_send(chat_id,
+                    f"✅ Default image model set:\n⭐ {_default_image_label()}\n\n"
+                    "/create will use this model.",
+                    reply_markup={"inline_keyboard": [
+                        [{"text": "🎨 Choose another",
+                          "callback_data": "adm:imgchoose"}],
+                        [{"text": "⬅️ Image Settings",
+                          "callback_data": "adm:imgsys"}]]},
+                    message_id=mid)
+        elif action == "imgauto":
+            edit_or_send(chat_id, "🤖 Scanning providers for the best image model…",
+                         message_id=mid)
+            best = auto_choose_image_model()
+            if best:
+                edit_or_send(chat_id,
+                    f"🤖 Auto-chosen image model:\n"
+                    f"⭐ {best['provider']} / {best['model']}\n\n"
+                    "/create will use this model.",
+                    reply_markup={"inline_keyboard": [
+                        [{"text": "🎨 Choose manually",
+                          "callback_data": "adm:imgchoose"}],
+                        [{"text": "⬅️ Image Settings",
+                          "callback_data": "adm:imgsys"}]]},
+                    message_id=mid)
+            else:
+                edit_or_send(chat_id,
+                    "❌ No image model found on any ON provider.\n"
+                    "Turn a provider ON or choose manually.",
+                    reply_markup={"inline_keyboard": [
+                        [{"text": "🎨 Choose manually",
+                          "callback_data": "adm:imgchoose"}],
+                        [{"text": "⬅️ Image Settings",
+                          "callback_data": "adm:imgsys"}]]},
+                    message_id=mid)
         elif action == "stats":
             edit_or_send(chat_id, stats_text(),
                           reply_markup={"inline_keyboard":[[{"text":"🔄 Refresh","callback_data":"adm:stats","style":"primary"},
@@ -5418,7 +5653,7 @@ def health_server():
     from http.server import BaseHTTPRequestHandler, HTTPServer
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
-            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-createdefault")
+            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-imgchoose")
         def log_message(self, *a): pass
     HTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), H).serve_forever()
 
