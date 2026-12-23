@@ -2578,14 +2578,16 @@ def _tg_download(file_id, timeout=60):
         raise FileTooLarge(f"{len(raw)} bytes > 2MB cap")
     return raw
 
-def _shrink_image(raw, max_dim=1024):
+def _shrink_image(raw, max_dim=1024, force=False):
     """Downscale to <=max_dim JPEG q80 when large. Returns (bytes, mime).
+    force=True: always re-encode as JPEG (no PNG/small passthrough) —
+    image-edit APIs (SenseNova) reject some PNG/oversize inputs.
     No Pillow / unreadable image -> original bytes, jpeg mime guess."""
     try:
         import io
         from PIL import Image
         im = Image.open(io.BytesIO(raw))
-        if max(im.size) <= max_dim and len(raw) <= 500_000:
+        if not force and max(im.size) <= max_dim and len(raw) <= 500_000:
             mime = "image/png" if im.format == "PNG" else "image/jpeg"
             return raw, mime
         if im.mode in ("RGBA", "LA", "P"):
@@ -2765,30 +2767,46 @@ def _image_call(api, prompt, raw_image):
     """One image attempt -> (bytes|None, status, detail).
     Edit: JSON /images/generations with the photo as data-URL in "image"
     FIRST (live-verified SenseNova u1.6-lite shape, ~26s; its multipart
-    /images/edits 400s). Multipart /images/edits only as fallback for
-    other providers on shape errors (400/404/405/422/501).
-    Create: generations. Timeout 180s (generation takes ~30s)."""
+    /images/edits 400s). Input always force-converted to JPEG <=1024px
+    (PNG/1536px passthrough got 400 invalid arguments live). On a 400
+    invalid-arguments from that variant, retry once with 768px JPEG +
+    prompt truncated to 500 chars, then multipart /images/edits as last
+    fallback for other providers on shape errors (400/404/405/422/501).
+    Create: generations. Timeout 180s (generation takes ~30s).
+    Detail joins ALL variant errors so owner alerts show every failure,
+    not just the last variant tried."""
     import io, base64
     base = api["base_url"].rstrip("/")
     hdr = {"Authorization": f"Bearer {api['api_key']}"}
-    variants = []
-    if raw_image:
-        data_img, mime = _shrink_image(raw_image, 1536)
-        data_url = f"data:{mime};base64,{base64.b64encode(data_img).decode()}"
-        variants.append(("generations-json-ref", lambda: SESSION.post(
+
+    def _gen_ref(data_img, pr):
+        data_url = "data:image/jpeg;base64," + \
+            base64.b64encode(data_img).decode()
+        return lambda: SESSION.post(
             base + "/images/generations", headers=hdr, timeout=180,
-            json={"model": api["model"], "prompt": prompt, "n": 1,
-                  "image": data_url})))
+            json={"model": api["model"], "prompt": pr, "n": 1,
+                  "image": data_url})
+
+    variants = []  # (name, call)
+    data_img = None
+    if raw_image:
+        data_img, _mime = _shrink_image(raw_image, 1024, force=True)
+        variants.append(("generations-json-ref",
+                         _gen_ref(data_img, prompt)))
         variants.append(("edits-multipart", lambda: SESSION.post(
             base + "/images/edits", headers=hdr, timeout=180,
-            files={"image": ("photo.jpg", io.BytesIO(data_img), mime)},
+            files={"image": ("photo.jpg", io.BytesIO(data_img),
+                             "image/jpeg")},
             data={"model": api["model"], "prompt": prompt, "n": "1"})))
     else:
         variants.append(("generations", lambda: SESSION.post(
             base + "/images/generations", headers=hdr, timeout=180,
             json={"model": api["model"], "prompt": prompt, "n": 1})))
-    status, detail = 0, "no variant tried"
-    for name, call in variants:
+    status, errors = 0, []
+    i = 0
+    while i < len(variants):
+        name, call = variants[i]
+        i += 1
         try:
             r = call()
             status = r.status_code
@@ -2803,15 +2821,24 @@ def _image_call(api, prompt, raw_image):
             detail = (err.get("message") if isinstance(err, dict) else err) \
                 or (r.text or "")[:160] or "empty image reply"
             detail = f"{name}: HTTP {status} {detail}"[:220]
+            errors.append(detail)
             if _is_content_filter(detail):
                 break  # safety block: other variant would block too
+            if (name == "generations-json-ref" and status == 400
+                    and "invalid" in detail.lower()):
+                # SenseNova shape/size/prompt-length rejection: one
+                # smaller+shorter retry before the multipart fallback.
+                small, _m = _shrink_image(raw_image, 768, force=True)
+                variants.insert(i, ("generations-json-ref-768",
+                                    _gen_ref(small, prompt[:500].rstrip())))
+                continue
             if status not in (400, 404, 405, 422, 501):
                 break  # auth/rate/server: variant retry won't help
         except Exception as e:
-            status, detail = 0, f"{name}: {scrub(e)}"[:220]
+            status = 0
+            errors.append(f"{name}: {scrub(e)}"[:220])
             break
-    return None, status, detail
-
+    return None, status, " | ".join(errors)[:700] or "no variant tried"
 def image_auto_enhance_on():
     """Owner toggle (default ON): expand short / filter-rejected image
     prompts via a chat model before calling the image model.
@@ -2979,11 +3006,12 @@ def generate_image_reply(chat_id, user_id, hist_key, prompt, raw_image=None):
     _flush_provider_failures(attempts[0].get("_req_id"))
     owner_alert("Image generation - all models failed", last_err,
                 throttle_key="image|alldown")
-    if user_id == ADMIN_ID:
-        send(chat_id, f"⚠️ Image failed: {scrub(last_err)}")
-    else:
-        send(chat_id, "⚠️ Sorry, image models are busy right now — "
-                      "there's a lot of rush. Please try again in a minute.")
+    # Friendly message for everyone (owner included): raw provider
+    # detail goes only to the owner alert above, never into chat.
+    send(chat_id, "⚠️ Sorry, the image could not be created right now — "
+                  "there's a lot of rush. Please try again in a minute"
+                  + (" (full error detail sent to your owner alerts)."
+                     if user_id == ADMIN_ID else "."))
     return False
 
 def _ffmpeg_exe():
@@ -5087,7 +5115,7 @@ def health_server():
     from http.server import BaseHTTPRequestHandler, HTTPServer
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
-            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-ownermodels")
+            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-imgfix2")
         def log_message(self, *a): pass
     HTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), H).serve_forever()
 
