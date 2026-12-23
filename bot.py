@@ -52,7 +52,9 @@ def tg(method, **kw):
 
 def md_to_html(text):
     t = html.escape(text)
-    t = re.sub(r"```(\w*)\n(.*?)```", lambda m: f"<pre>{m.group(2)}</pre>", t, flags=re.S)
+    t = re.sub(r"```[ \t]*(\w*)[ \t]*\n?(.*?)```",
+               lambda m: f'<pre><code class="language-{m.group(1) or "text"}">{m.group(2).strip()}</code></pre>',
+               t, flags=re.S)
     t = re.sub(r"`([^`\n]+)`", r"<code>\1</code>", t)
     t = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", t, flags=re.S)
     t = re.sub(r"(?<!\w)\*([^\*\n]+)\*(?!\w)", r"<i>\1</i>", t)
@@ -60,6 +62,20 @@ def md_to_html(text):
     return t
 
 def send(chat_id, text, reply_markup=None):
+    # Very long replies with code: send code as file, text summary in chat
+    if len(text) > 6000 and "```" in text:
+        import io
+        blocks = re.findall(r"```[ \t]*(\w*)[ \t]*\n?(.*?)```", text, flags=re.S)
+        intro = re.sub(r"```.*?```", "", text, flags=re.S).strip()[:3000]
+        ext = {"html": "html", "python": "py", "javascript": "js", "js": "js",
+               "css": "css", "java": "java", "c": "c", "cpp": "cpp", "json": "json"}
+        for i, (lang, code) in enumerate(blocks[:3]):
+            requests.post(f"{TG}/sendDocument",
+                data={"chat_id": chat_id, "caption": f"📄 Code file {i+1} ({lang or 'text'})"},
+                files={"document": (f"code-{i+1}.{ext.get(lang.lower(),'txt')}",
+                                    io.BytesIO(code.strip().encode()), "text/plain")},
+                timeout=30)
+        text = intro or "📄 Code file me bhej diya hai 👆"
     last = None
     for i in range(0, len(text), 4000):
         chunk = text[i:i+4000]
@@ -73,6 +89,16 @@ def send(chat_id, text, reply_markup=None):
             r = tg("sendMessage", **kw)
         last = r
     return last
+
+def send_rich(chat_id, markdown, reply_markup=None):
+    """Bot API 10.1 rich message (headings/lists/tables), fallback to plain send."""
+    kw = {"chat_id": chat_id, "rich_message": {"markdown": markdown}}
+    if reply_markup:
+        kw["reply_markup"] = reply_markup
+    r = tg("sendRichMessage", **kw)
+    if not r.get("ok"):
+        return send(chat_id, markdown, reply_markup=reply_markup)
+    return r
 
 def edit_or_send(chat_id, text, reply_markup=None, message_id=None):
     if message_id:
@@ -116,7 +142,7 @@ def ai_stream(chat_id, user_id, text):
     msgs += [{"role": h["role"], "content": h["content"]} for h in hist]
     msgs.append({"role": "user", "content": text})
     draft_id = int(time.time() * 1000) % 2000000000
-    for api in apis.find({"enabled": True}).sort("priority", 1):
+    for api in ordered_apis("text"):
         try:
             with requests.post(api["base_url"].rstrip("/") + "/chat/completions",
                 headers={"Authorization": f"Bearer {api['api_key']}"},
@@ -138,10 +164,10 @@ def ai_stream(chat_id, user_id, text):
                     full += delta
                     if time.time() - last_push > 0.7 and full.strip():
                         tg("sendMessageDraft", chat_id=chat_id, draft_id=draft_id,
-                           text=md_to_html(full[-3900:]), parse_mode="HTML")
+                           text=md_to_html(clean_reply(full)[-3900:] or "🤔 Thinking…"), parse_mode="HTML")
                         last_push = time.time()
                 if full.strip():
-                    reply = full.strip()
+                    reply = clean_reply(full)
                     history.insert_many([
                         {"user_id": user_id, "role": "user", "content": text, "ts": time.time()},
                         {"user_id": user_id, "role": "assistant", "content": reply, "ts": time.time()}])
@@ -162,14 +188,14 @@ def ai_reply(user_id, text):
     msgs += [{"role": h["role"], "content": h["content"]} for h in hist]
     msgs.append({"role": "user", "content": text})
     last_err = "No API configured. Admin: /addapi name|base_url|api_key|model"
-    for api in apis.find({"enabled": True}).sort("priority", 1):
+    for api in ordered_apis("text"):
         try:
             r = requests.post(api["base_url"].rstrip("/") + "/chat/completions",
                 headers={"Authorization": f"Bearer {api['api_key']}"},
                 json={"model": api["model"], "messages": msgs, "max_tokens": 2000},
                 timeout=120)
             data = r.json()
-            reply = data["choices"][0]["message"]["content"].strip()
+            reply = clean_reply(data["choices"][0]["message"].get("content") or "")
             if reply:
                 history.insert_many([
                     {"user_id": user_id, "role": "user", "content": text, "ts": time.time()},
@@ -180,6 +206,60 @@ def ai_reply(user_id, text):
             last_err = f"{api['name']}: {str(e)[:200]}"
             print("API fail", last_err)
     return "⚠️ " + last_err
+
+
+# ---------- Model capabilities & category defaults ----------
+CAPS = ["text", "vision", "audio", "image", "voice", "video"]
+CAP_ICON = {"text": "💬 Text", "vision": "📷 Vision", "audio": "🎧 Audio",
+            "image": "🖼 Image Gen", "voice": "🔊 Voice Gen", "video": "🎬 Video"}
+
+def detect_caps(model):
+    """Guess capabilities from model name. Owner can override in panel."""
+    m = (model or "").lower()
+    caps = {"text"}
+    if any(k in m for k in ("vision", "vl", "gpt-4o", "gpt-5", "claude", "gemini",
+                            "llava", "qwen2-vl", "qwen2.5-vl", "pixtral", "command-a-plus",
+                            "command-a-vision", "aya-vision", "multimodal", "omni")):
+        caps.add("vision")
+    if any(k in m for k in ("whisper", "transcribe", "stt", "speech-to-text", "asr",
+                            "parakeet", "canary")):
+        caps = {"audio"}
+    if any(k in m for k in ("dall-e", "gpt-image", "imagen", "flux", "stable-diffusion",
+                            "sdxl", "midjourney", "image-gen", "seedream", "nano-banana")):
+        caps = {"image"}
+    if any(k in m for k in ("tts", "text-to-speech", "eleven", "voice", "speech",
+                            "orpheus", "kokoro", "playht")):
+        caps = {"voice"}
+    if any(k in m for k in ("sora", "veo", "kling", "runway", "video", "wan", "hailuo")):
+        caps = {"video"}
+    if any(k in m for k in ("omni", "gpt-4o", "gemini")):
+        caps.add("audio")
+    return sorted(caps)
+
+def api_caps(a):
+    return a.get("caps") or detect_caps(a.get("model", ""))
+
+def ordered_apis(cap="text"):
+    """Default API for category first, then priority order. Only capable ones,
+    falling back to all enabled if none marked capable."""
+    default = cfg(f"default_{cap}")
+    all_apis = list(apis.find({"enabled": True}).sort("priority", 1))
+    capable = [a for a in all_apis if cap in api_caps(a)]
+    pool = capable or all_apis
+    pool.sort(key=lambda a: (0 if a["name"] == default else 1, a["priority"]))
+    return pool
+
+def clean_reply(text):
+    """Strip thinking/reasoning blocks from model output."""
+    if not text:
+        return text
+    t = re.sub(r"<think>.*?</think>", "", text, flags=re.S | re.I)
+    t = re.sub(r"<thinking>.*?</thinking>", "", t, flags=re.S | re.I)
+    t = re.sub(r"<reasoning>.*?</reasoning>", "", t, flags=re.S | re.I)
+    t = re.sub(r"^\s*<R>\s*", "", t)
+    t = re.sub(r"^\s*(Thinking|Reasoning):.*?\n\n", "", t, flags=re.S | re.I, count=1) \
+        if t.lstrip().lower().startswith(("thinking:", "reasoning:")) else t
+    return t.strip()
 
 # ---------- Owner-only API management (any OpenAI-compatible provider) ----------
 
@@ -221,7 +301,7 @@ def test_api(base_url, api_key, model):
                   "messages": [{"role": "user", "content": "Reply with exactly: OK"}]},
             timeout=90)
         data = r.json()
-        reply = data["choices"][0]["message"]["content"].strip()
+        reply = clean_reply(data["choices"][0]["message"].get("content") or "")
         return (True, reply[:120]) if reply else (False, "empty reply")
     except Exception as e:
         try:
@@ -277,12 +357,22 @@ def send_api_detail(chat_id, name, message_id=None):
     a = apis.find_one({"name": name})
     if not a:
         return edit_or_send(chat_id, "❌ API not found.", message_id=message_id)
+    caps = api_caps(a)
+    defaults = [CAP_ICON[c] for c in CAPS if cfg(f"default_{c}") == name]
+    cap_btns = [[{"text": f"{'✅' if c in caps else '⬜'} {CAP_ICON[c]}",
+                  "callback_data": f"adm:cap:{name}:{c}"} for c in CAPS[i:i+3]]
+                for i in (0, 3)]
+    def_btns = [[{"text": f"⭐ {CAP_ICON[c]}", "callback_data": f"adm:def:{name}:{c}"}
+                 for c in CAPS[i:i+3]] for i in (0, 3)]
     edit_or_send(chat_id,
          f"🔌 {a['name']}\n"
          f"Model: {a['model']}\n"
          f"Base URL: {a['base_url']}\n"
          f"Key: {mask_key(a['api_key'])}\n"
-         f"Priority: {a['priority']}  •  {'🟢 Enabled' if a['enabled'] else '🔴 Disabled'}",
+         f"Priority: {a['priority']}  •  {'🟢 Enabled' if a['enabled'] else '🔴 Disabled'}\n"
+         f"🧩 Capabilities: {', '.join(CAP_ICON[c] for c in caps)}\n"
+         f"⭐ Default for: {', '.join(defaults) if defaults else '—'}\n\n"
+         "Tap capability to toggle. ⭐ row = set as default for that category.",
          reply_markup={"inline_keyboard": [
              [{"text": "🧪 Test", "callback_data": f"adm:test:{name}"},
               {"text": "🤖 Change Model", "callback_data": f"adm:models:{name}"}],
@@ -291,6 +381,7 @@ def send_api_detail(chat_id, name, message_id=None):
              [{"text": "🔴 Disable" if a["enabled"] else "🟢 Enable",
                "callback_data": f"adm:toggle:{name}"},
               {"text": "🗑 Delete", "callback_data": f"adm:del:{name}"}],
+             *cap_btns, *def_btns,
              [{"text": "⬅️ My APIs", "callback_data": "adm:list"}],
          ]}, message_id=message_id)
 
@@ -335,13 +426,13 @@ def finish_model_choice(chat_id, user_id, model, message_id=None):
                         [{"text": "❌ Cancel", "callback_data": "adm:cancel"}],
                     ]})
     if st.get("mode") == "change":
-        apis.update_one({"name": st["name"]}, {"$set": {"model": model}})
+        apis.update_one({"name": st["name"]}, {"$set": {"model": model, "caps": detect_caps(model)}})
         clear_state(user_id)
         return send_api_detail(chat_id, st["name"], message_id=message_id)
     last = apis.find_one(sort=[("priority", -1)])
     prio = (last["priority"] + 1) if last else 1
     apis.insert_one({"name": st["name"], "base_url": st["base_url"],
-                     "api_key": st["api_key"], "model": model,
+                     "api_key": st["api_key"], "model": model, "caps": detect_caps(model),
                      "priority": prio, "enabled": True})
     clear_state(user_id)
     send_api_list(chat_id, message_id=message_id)
@@ -511,7 +602,7 @@ def is_member(user_id):
 STRINGS = {
  "en": {
   "welcome": "👋 **Welcome, {name}!**\n\n🤖 **Uncensored AI** — your personal AI assistant, right here on Telegram.\n\n✨ **What I can do:**\n• 💬 Answer any question — English, Hindi or Hinglish\n• 🧠 Remember our conversation\n• 📷 Send a photo, I'll look and tell you\n• 📄 Send a file (.txt), I'll summarize it\n• ⚡ Streaming replies — watch the answer type out\n\n🎁 Your first **{limit} prompts are completely free**. After that, join our channel for unlimited chat.\n\n👇 Just type your question and send it!",
-  "help": "❓ **Help — Uncensored AI**\n\n💬 **Chat:** Just type a message, AI will reply.\n📷 **Photo:** Send a photo, write your question in the caption.\n📄 **File:** Send a .txt/.md file to get a summary.\n🔍 **Inline:** Type `@aihackurbot question` in any chat.\n\n⌨️ **Commands:**\n/start — Welcome menu\n/settings — Reply language (English/Hindi/Hinglish/Auto)\n/me — Your profile and free limit\n/export — Download chat history\n/reset — Clear chat history\n/help — This help\n\n🎁 **Free limit:** {limit} prompts, then join {channel} for unlimited chat.\n🔄 Every answer has Regenerate and Copy buttons.",
+  "help": "❓ **Help — Uncensored AI**\n\n💬 **Chat:** Just type a message, AI will reply.\n📷 **Photo:** Send a photo, write your question in the caption.\n📄 **File:** Send a .txt/.md file to get a summary.\n🔍 **Inline:** Type `@aihackurbot question` in any chat.\n\n⌨️ **Commands:**\n/start — Welcome menu\n/settings — Reply language (English/Hindi/Hinglish/Auto)\n/me — Your profile and free limit\n/export — Download chat history\n/reset — Clear chat history\n/help — This help",
   "join": "🔒 Your free limit is over ({limit} prompts).\n\nTo continue the conversation, join our channel:\n📢 {channel}\n\nAfter joining, tap the ✅ I Joined button.",
   "joined_ok": "✅ Welcome! You can chat unlimited now. Send your message 👇",
   "chat_start": "💬 **Let's get started!**\n\nType your question and send it — I'll reply right away. 👇",
@@ -528,7 +619,7 @@ STRINGS = {
  },
  "hi": {
   "welcome": "👋 **स्वागत है, {name}!**\n\n🤖 **Uncensored AI** — आपका पर्सनल AI असिस्टेंट, सीधे Telegram पर।\n\n✨ **मैं क्या कर सकता हूँ:**\n• 💬 किसी भी सवाल का जवाब — English, Hindi या Hinglish\n• 🧠 हमारी बातचीत याद रखता हूँ\n• 📷 फोटो भेजो, देखकर बताऊँगा\n• 📄 फाइल (.txt) भेजो, सारांश दूँगा\n• ⚡ स्ट्रीमिंग जवाब — जवाब टाइप होते हुए दिखेगा\n\n🎁 आपके पहले **{limit} प्रॉम्प्ट बिल्कुल मुफ़्त** हैं। उसके बाद चैनल जॉइन करके असीमित चैट करो।\n\n👇 बस अपना सवाल लिखकर भेज दो!",
-  "help": "❓ **मदद — Uncensored AI**\n\n💬 **चैट:** बस मैसेज लिखो, AI जवाब देगा।\n📷 **फोटो:** फोटो भेजो, कैप्शन में सवाल लिख सकते हो।\n📄 **फाइल:** .txt/.md फाइल भेजो, सारांश मिलेगा।\n🔍 **इनलाइन:** किसी भी चैट में `@aihackurbot सवाल` लिखो।\n\n⌨️ **कमांड:**\n/start — स्वागत मेनू\n/settings — जवाब की भाषा\n/me — आपकी प्रोफ़ाइल और मुफ़्त सीमा\n/export — चैट हिस्ट्री डाउनलोड\n/reset — चैट हिस्ट्री साफ़ करें\n/help — यह मदद\n\n🎁 **मुफ़्त सीमा:** {limit} प्रॉम्प्ट, फिर {channel} जॉइन करके असीमित चैट।",
+  "help": "❓ **मदद — Uncensored AI**\n\n💬 **चैट:** बस मैसेज लिखो, AI जवाब देगा।\n📷 **फोटो:** फोटो भेजो, कैप्शन में सवाल लिख सकते हो।\n📄 **फाइल:** .txt/.md फाइल भेजो, सारांश मिलेगा।\n🔍 **इनलाइन:** किसी भी चैट में `@aihackurbot सवाल` लिखो।\n\n⌨️ **कमांड:**\n/start — स्वागत मेनू\n/settings — जवाब की भाषा\n/me — आपकी प्रोफ़ाइल और मुफ़्त सीमा\n/export — चैट हिस्ट्री डाउनलोड\n/reset — चैट हिस्ट्री साफ़ करें\n/help — यह मदद",
   "join": "🔒 आपकी मुफ़्त सीमा खत्म हो गई ({limit} प्रॉम्प्ट)।\n\nबातचीत जारी रखने के लिए हमारा चैनल जॉइन करो:\n📢 {channel}\n\nजॉइन करने के बाद ✅ I Joined बटन दबाओ।",
   "joined_ok": "✅ स्वागत है! अब असीमित चैट कर सकते हो। मैसेज भेजो 👇",
   "chat_start": "💬 **चलिए शुरू करते हैं!**\n\nअपना सवाल लिखकर भेजो — मैं तुरंत जवाब दूँगा। 👇",
@@ -545,7 +636,7 @@ STRINGS = {
  },
  "hinglish": {
   "welcome": "👋 **Welcome, {name}!**\n\n🤖 **Uncensored AI** — tumhara personal AI assistant, seedha Telegram par.\n\n✨ **Kya kar sakta hoon:**\n• 💬 Kisi bhi sawal ka jawab — English, Hindi ya Hinglish\n• 🧠 Tumhari baat-cheet yaad rakhta hoon\n• 📷 Photo bhejo, dekh kar bataunga\n• 📄 File (.txt) bhejo, summary dunga\n• ⚡ Streaming reply — jawab type hote hue dikhega\n\n🎁 Pehle **{limit} prompts bilkul free** hain. Uske baad channel join karke unlimited chat karo.\n\n👇 Bas apna sawal likh kar bhej do!",
-  "help": "❓ **Help — Uncensored AI**\n\n💬 **Chat:** Bas message likho, AI jawab dega.\n📷 **Photo:** Photo bhejo, caption me sawal likh sakte ho.\n📄 **File:** .txt/.md file bhejo, summary milega.\n🔍 **Inline:** Kisi bhi chat me `@aihackurbot sawal` likho.\n\n⌨️ **Commands:**\n/start — Welcome menu\n/settings — Reply language\n/me — Apni profile aur free limit\n/export — Chat history download\n/reset — Chat history clear\n/help — Ye help\n\n🎁 **Free limit:** {limit} prompts, phir {channel} join karke unlimited.",
+  "help": "❓ **Help — Uncensored AI**\n\n💬 **Chat:** Bas message likho, AI jawab dega.\n📷 **Photo:** Photo bhejo, caption me sawal likh sakte ho.\n📄 **File:** .txt/.md file bhejo, summary milega.\n🔍 **Inline:** Kisi bhi chat me `@aihackurbot sawal` likho.\n\n⌨️ **Commands:**\n/start — Welcome menu\n/settings — Reply language\n/me — Apni profile aur free limit\n/export — Chat history download\n/reset — Chat history clear\n/help — Ye help",
   "join": "🔒 Free limit khatam ho gayi ({limit} prompts).\n\nConversation continue rakhne ke liye hamara channel join karo:\n📢 {channel}\n\nJoin karne ke baad ✅ I Joined button dabao.",
   "joined_ok": "✅ Welcome! Ab unlimited chat kar sakte ho. Message bhejo 👇",
   "chat_start": "💬 **Chalo shuru karte hain!**\n\nApna sawal likh kar bhej do — main turant jawab dunga. 👇",
@@ -652,12 +743,12 @@ def handle(msg):
                         {"type": "text", "text": caption},
                         {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}]}]
             done = False
-            for api in apis.find({"enabled": True}).sort("priority", 1):
+            for api in ordered_apis("vision"):
                 try:
                     r = requests.post(api["base_url"].rstrip("/") + "/chat/completions",
                         headers={"Authorization": f"Bearer {api['api_key']}"},
                         json={"model": api["model"], "messages": msgs, "max_tokens": 1500}, timeout=120)
-                    reply = r.json()["choices"][0]["message"]["content"].strip()
+                    reply = clean_reply(r.json()["choices"][0]["message"].get("content") or "")
                     if reply:
                         send(chat_id, reply); done = True; break
                 except Exception:
@@ -686,6 +777,41 @@ def handle(msg):
         except Exception as e:
             send(chat_id, f"⚠️ File error: {str(e)[:150]}")
         return
+    if (msg.get("voice") or msg.get("audio")) and user_id:
+        media = msg.get("voice") or msg.get("audio")
+        if user_id != ADMIN_ID:
+            u = users.find_one({"user_id": user_id}) or {}
+            if u.get("prompt_count", 0) >= free_limit() and not is_member(user_id):
+                return send_join(chat_id, user_id)
+            users.update_one({"user_id": user_id}, {"$inc": {"prompt_count": 1}})
+        tg("sendChatAction", chat_id=chat_id, action="typing")
+        try:
+            f = tg("getFile", file_id=media["file_id"])["result"]
+            audio = requests.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{f['file_path']}", timeout=30).content
+            transcript = None
+            for api in ordered_apis("audio"):
+                if "audio" not in api_caps(api):
+                    continue
+                try:
+                    import io
+                    r = requests.post(api["base_url"].rstrip("/") + "/audio/transcriptions",
+                        headers={"Authorization": f"Bearer {api['api_key']}"},
+                        files={"file": ("voice.ogg", io.BytesIO(audio), "audio/ogg")},
+                        data={"model": api["model"]}, timeout=120)
+                    transcript = (r.json().get("text") or "").strip()
+                    if transcript:
+                        break
+                except Exception:
+                    continue
+            if transcript:
+                send(chat_id, f"🎤 _{transcript}_")
+                if not ai_stream(chat_id, user_id, transcript):
+                    send(chat_id, ai_reply(user_id, transcript))
+            else:
+                send(chat_id, "⚠️ Voice samajh nahi aaya — admin ko ek audio/whisper model add karke ⭐ Audio default set karna hoga.")
+        except Exception as e:
+            send(chat_id, f"⚠️ Voice error: {str(e)[:150]}")
+        return
     if not text:
         return
     users.update_one({"user_id": user_id},
@@ -702,8 +828,57 @@ def handle(msg):
         if user_id == ADMIN_ID:
             rows.append([{"text": "👑 Admin Panel", "callback_data": "adm:panel", "style": "success"}])
         send(chat_id, "🤖", reply_markup={"remove_keyboard": True})
-        return send(chat_id, tr(user_id, "welcome", name=name, limit=free_limit()),
+        return send_rich(chat_id, tr(user_id, "welcome", name=name, limit=free_limit()),
                     reply_markup={"inline_keyboard": rows})
+    if text.startswith("/imagine"):
+        prompt = text[len("/imagine"):].strip()
+        if not prompt:
+            return send(chat_id, "🖼 Usage: /imagine a cat in space")
+        if user_id != ADMIN_ID:
+            u = users.find_one({"user_id": user_id}) or {}
+            if u.get("prompt_count", 0) >= free_limit() and not is_member(user_id):
+                return send_join(chat_id, user_id)
+            users.update_one({"user_id": user_id}, {"$inc": {"prompt_count": 1}})
+        tg("sendChatAction", chat_id=chat_id, action="upload_photo")
+        for api in ordered_apis("image"):
+            if "image" not in api_caps(api):
+                continue
+            try:
+                r = requests.post(api["base_url"].rstrip("/") + "/images/generations",
+                    headers={"Authorization": f"Bearer {api['api_key']}"},
+                    json={"model": api["model"], "prompt": prompt, "n": 1}, timeout=180)
+                item = r.json()["data"][0]
+                if item.get("url"):
+                    tg("sendPhoto", chat_id=chat_id, photo=item["url"], caption=f"🖼 {prompt[:200]}")
+                    return
+                if item.get("b64_json"):
+                    import io, base64
+                    requests.post(f"{TG}/sendPhoto", data={"chat_id": chat_id, "caption": f"🖼 {prompt[:200]}"},
+                        files={"photo": ("image.png", io.BytesIO(base64.b64decode(item["b64_json"])), "image/png")}, timeout=60)
+                    return
+            except Exception:
+                continue
+        return send(chat_id, "⚠️ Image model not set. Admin: add an image API and set ⭐ Image Gen default.")
+    if text.startswith("/speak"):
+        prompt = text[len("/speak"):].strip()
+        if not prompt:
+            return send(chat_id, "🔊 Usage: /speak hello, how are you")
+        tg("sendChatAction", chat_id=chat_id, action="record_voice")
+        for api in ordered_apis("voice"):
+            if "voice" not in api_caps(api):
+                continue
+            try:
+                r = requests.post(api["base_url"].rstrip("/") + "/audio/speech",
+                    headers={"Authorization": f"Bearer {api['api_key']}"},
+                    json={"model": api["model"], "input": prompt[:1000], "voice": "alloy"}, timeout=120)
+                if r.status_code == 200 and len(r.content) > 1000:
+                    import io
+                    requests.post(f"{TG}/sendVoice", data={"chat_id": chat_id},
+                        files={"voice": ("voice.mp3", io.BytesIO(r.content), "audio/mpeg")}, timeout=60)
+                    return
+            except Exception:
+                continue
+        return send(chat_id, "⚠️ Voice model not set. Admin: add a TTS API and set ⭐ Voice Gen default.")
     if text.startswith("/help"):
         return send_help(chat_id, user_id)
     if text.startswith(("/settings", "/language", "/lang")):
@@ -856,6 +1031,18 @@ def handle_callback(cb):
             set_state(user_id, step="channel")
             edit_or_send(chat_id, f"📢 Current channel: {channel_name()}\nNaya channel username bhejo, jaise @rkgamersbgmi",
                 message_id=mid)
+        elif action == "cap":
+            nm, cap = arg.rsplit(":", 1)
+            a = apis.find_one({"name": nm})
+            if a:
+                caps = set(api_caps(a))
+                caps.discard(cap) if cap in caps else caps.add(cap)
+                apis.update_one({"name": nm}, {"$set": {"caps": sorted(caps)}})
+            send_api_detail(chat_id, nm, message_id=mid)
+        elif action == "def":
+            nm, cap = arg.rsplit(":", 1)
+            set_cfg(f"default_{cap}", nm)
+            send_api_detail(chat_id, nm, message_id=mid)
         elif action == "sysprompt":
             send_sysprompt(chat_id, message_id=mid)
         elif action == "syschange":
@@ -941,6 +1128,21 @@ def handle_callback(cb):
             apis.delete_one({"name": arg})
             send_api_list(chat_id, message_id=mid)
 
+def handle_guest(msg):
+    """Bot API 10.0 guest mode: reply in chats bot is not a member of."""
+    text = re.sub(r"@aihackurbot", "", msg.get("text") or "", flags=re.I).strip()
+    gid = msg.get("guest_query_id")
+    user_id = msg.get("from", {}).get("id")
+    if not text or not gid:
+        return
+    reply = ai_reply(user_id, text)
+    tg("answerGuestQuery", guest_query_id=gid, result={
+        "type": "article", "id": "1", "title": "🤖 Uncensored AI",
+        "description": reply[:100],
+        "input_message_content": {"message_text": md_to_html(reply[:3900]), "parse_mode": "HTML"},
+        "reply_markup": {"inline_keyboard": [[
+            {"text": "💬 Chat with bot", "url": "https://t.me/aihackurbot", "style": "primary"}]]}})
+
 def handle_inline(q):
     text = (q.get("query") or "").strip()
     if len(text) < 3:
@@ -969,21 +1171,25 @@ def main():
         {"command": "me", "description": "My profile & limit"},
         {"command": "export", "description": "Download chat history"},
         {"command": "help", "description": "Help & features"},
+        {"command": "imagine", "description": "Generate an image"},
+        {"command": "speak", "description": "Text to voice"},
     ])
     tg("setChatMenuButton", menu_button={"type": "commands"})
-    print("setMySettings:", tg("setMySettings", inline_mode=True, inline_placeholder="Ask AI anything..."))
+    print("setMySettings:", tg("setMySettings", supports_inline_queries=True, inline_query_placeholder="Ask AI anything...", supports_guest_queries=True))
     print("Bot started")
     offset = None
     while True:
         try:
             r = requests.get(f"{TG}/getUpdates",
                              params={"timeout": 50, "offset": offset,
-                                     "allowed_updates": '["message","callback_query","my_chat_member","inline_query"]'},
+                                     "allowed_updates": '["message","callback_query","my_chat_member","inline_query","guest_message"]'},
                              timeout=60).json()
             for upd in r.get("result", []):
                 offset = upd["update_id"] + 1
                 if "message" in upd:
                     threading.Thread(target=handle, args=(upd["message"],), daemon=True).start()
+                elif "guest_message" in upd:
+                    threading.Thread(target=handle_guest, args=(upd["guest_message"],), daemon=True).start()
                 elif "inline_query" in upd:
                     threading.Thread(target=handle_inline, args=(upd["inline_query"],), daemon=True).start()
                 elif "my_chat_member" in upd:
