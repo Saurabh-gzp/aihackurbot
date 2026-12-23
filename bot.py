@@ -749,14 +749,27 @@ def admin_cmd(chat_id, text):
             name, base_url, api_key, model = [x.strip() for x in arg.split("|")]
         except ValueError:
             return send(chat_id, "Format:\n/addapi name|base_url|api_key|model\nExample:\n/addapi cohere|https://api.cohere.ai/compatibility/v1|KEY|command-a-plus-05-2026")
-        last = apis.find_one(sort=[("priority", -1)])
-        prio = (last["priority"] + 1) if last else 1
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,30}", name):
+            return send(chat_id, "❌ Name can contain only letters, numbers, - and _ (max 30).")
+        base_url = normalize_base(base_url)
+        if not base_url.startswith(("http://", "https://")):
+            return send(chat_id, "❌ Base URL must start with https://")
+        send(chat_id, f"🧪 Testing '{model}'…")
+        ok, detail = test_api(base_url, api_key, model)
+        if not ok:
+            return send(chat_id, f"❌ Test failed, not saved:\n{detail}")
+        existing = apis.find_one({"name": name})
+        if existing:
+            prio = existing["priority"]
+        else:
+            last = apis.find_one(sort=[("priority", -1)])
+            prio = (last["priority"] + 1) if last else 1
         apis.update_one({"name": name}, {"$set": {
-            "name": name, "base_url": normalize_base(base_url), "api_key": api_key,
+            "name": name, "base_url": base_url, "api_key": api_key,
             "model": model, "caps": detect_caps(model),
-            "context_length": model_context(normalize_base(base_url), api_key, model),
+            "context_length": model_context(base_url, api_key, model),
             "priority": prio, "enabled": True}}, upsert=True)
-        send(chat_id, f"✅ API '{name}' saved (priority {prio}, model {model})")
+        send(chat_id, f"✅ API '{name}' tested and saved (priority {prio}, model {model})")
     elif cmd == "/listapi":
         send_api_list(chat_id)
     elif cmd == "/delapi":
@@ -768,6 +781,8 @@ def admin_cmd(chat_id, text):
     elif cmd == "/stats":
         send(chat_id, f"Users: {users.count_documents({})}\nMessages: {history.count_documents({})}\nAPIs: {apis.count_documents({})}")
     elif cmd == "/broadcast":
+        if not arg.strip():
+            return send(chat_id, "Format: /broadcast your message")
         n = failed = 0
         for u in users.find({}, {"user_id": 1}):
             r = send(u["user_id"], arg)
@@ -898,12 +913,15 @@ def handle(msg):
     if msg["chat"].get("type") in ("group", "supergroup", "channel"):
         if not allowed_chats.find_one({"chat_id": chat_id}):
             return
-        text0 = (msg.get("text") or "")
+        text0 = (msg.get("text") or msg.get("caption") or "")
         replied = (msg.get("reply_to_message") or {}).get("from", {})
         if "@aihackurbot" not in text0.lower() and not replied.get("is_bot"):
             return
         msg = dict(msg)
-        msg["text"] = re.sub(r"@aihackurbot", "", text0, flags=re.I).strip()
+        if msg.get("text"):
+            msg["text"] = re.sub(r"@aihackurbot", "", msg["text"], flags=re.I).strip()
+        if msg.get("caption"):
+            msg["caption"] = re.sub(r"@aihackurbot", "", msg["caption"], flags=re.I).strip()
     user = msg.get("from", {})
     user_id = user.get("id")
     text = (msg.get("text") or "").strip()
@@ -961,6 +979,11 @@ def handle(msg):
                         json={"model": api["model"], "messages": msgs}, timeout=120)
                     reply = clean_reply(extract_delta(r.json())[0])
                     if reply:
+                        history.insert_many([
+                            {"user_id": hist_key, "role": "user",
+                             "content": f"[photo] {caption}", "ts": time.time()},
+                            {"user_id": hist_key, "role": "assistant",
+                             "content": reply, "ts": time.time()}])
                         send(chat_id, reply); done = True; break
                 except Exception:
                     continue
@@ -989,7 +1012,13 @@ def handle(msg):
             f = tg("getFile", file_id=doc["file_id"])["result"]
             content = requests.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{f['file_path']}", timeout=30).text
             q = (msg.get("caption") or "Summarize this file and give the main points.").strip()
-            send(chat_id, ai_reply(user_id, f"{q}\n\n--- FILE ---\n{content}", hist_key=hist_key))
+            reply = ai_reply(user_id, f"{q}\n\n--- FILE ---\n{content}",
+                             hist_key=hist_key, store=False)
+            history.insert_many([
+                {"user_id": hist_key, "role": "user",
+                 "content": f"{q} [file: {doc.get('file_name', 'file')}]", "ts": time.time()},
+                {"user_id": hist_key, "role": "assistant", "content": reply, "ts": time.time()}])
+            send(chat_id, reply)
         except Exception as e:
             send(chat_id, f"⚠️ File error: {str(e)[:150]}")
         return
@@ -1037,6 +1066,18 @@ def handle(msg):
     users.update_one({"user_id": user_id},
         {"$set": {"user_id": user_id, "name": user.get("first_name", ""),
                   "username": user.get("username", "")}}, upsert=True)
+    text = re.sub(r"^(/[A-Za-z_]+)@aihackurbot\b", r"\1", text, flags=re.I)
+    if text in ("⚙️ Settings", "🧹 Reset Chat", "❓ Help", "👑 Admin Panel"):
+        if text == "⚙️ Settings":
+            return send_settings(chat_id, user_id)
+        if text == "🧹 Reset Chat":
+            history.delete_many({"user_id": hist_key})
+            return send(chat_id, tr(user_id, "cleared"))
+        if text == "❓ Help":
+            return send_help(chat_id, user_id)
+        if user_id == ADMIN_ID:
+            return send_admin_panel(chat_id)
+        return send(chat_id, "🔒 Owner only.")
     if text.startswith("/start"):
         name = user.get("first_name", "friend")
         rows = [[{"text": "💬 Start Chatting", "callback_data": "chat", "style": "success"},
@@ -1102,7 +1143,7 @@ def handle(msg):
             try:
                 r = requests.post(api["base_url"].rstrip("/") + "/audio/speech",
                     headers={"Authorization": f"Bearer {api['api_key']}"},
-                    json={"model": api["model"], "input": prompt[:1000], "voice": "alloy"}, timeout=120)
+                    json={"model": api["model"], "input": prompt, "voice": "alloy"}, timeout=120)
                 if r.status_code == 200 and len(r.content) > 1000:
                     import io
                     requests.post(f"{TG}/sendVoice", data={"chat_id": chat_id},
@@ -1121,6 +1162,8 @@ def handle(msg):
             user_id, "free_used", used=u.get("prompt_count", 0), limit=free_limit())
         return send(chat_id, f"👤 {u.get('name','')}\nID: {user_id}\n🌐 Language: {LANGUAGES.get(user_lang(user_id),('English',))[0]}\n{member}\n💬 Saved messages: {history.count_documents({'user_id': user_id})}")
     if text.startswith("/export"):
+        if msg["chat"].get("type") != "private":
+            return send(chat_id, "🔒 Chat export is private — send /export in a direct chat with me.")
         hist = list(history.find({"user_id": user_id},
                     {"_id": 0, "role": 1, "content": 1}).sort("ts", 1))
         if not hist:
@@ -1131,7 +1174,7 @@ def handle(msg):
             files={"document": ("chat-history.md", io.BytesIO(data.encode()), "text/markdown")}, timeout=30)
         return
     if text.startswith("/reset"):
-        history.delete_many({"user_id": user_id})
+        history.delete_many({"user_id": hist_key})
         return send(chat_id, tr(user_id, "cleared"))
     if text.startswith("/") and user_id == ADMIN_ID:
         return admin_cmd(chat_id, text)
@@ -1324,10 +1367,15 @@ def handle_callback(cb):
                       base_url=a["base_url"], api_key=a["api_key"])
             return send_myai_picker(chat_id, user_id, 0, message_id=mid)
         if action == "page":
-            return send_myai_picker(chat_id, user_id, int(arg), message_id=mid)
+            return send_myai_picker(chat_id, user_id,
+                                    int(arg) if arg.lstrip("-").isdigit() else 0,
+                                    message_id=mid)
         if action == "model":
-            st = get_state(user_id); model = st["models"][int(arg)]
-            return finish_myai(chat_id, user_id, model, message_id=mid)
+            models = get_state(user_id).get("models", [])
+            if not arg.isdigit() or int(arg) >= len(models):
+                return edit_or_send(chat_id, "❌ Session expired. Start again from Settings → My AI.",
+                                    message_id=mid)
+            return finish_myai(chat_id, user_id, models[int(arg)], message_id=mid)
         if action == "manual":
             set_state(user_id, step="myai_model", name=get_state(user_id).get("name"))
             return edit_or_send(chat_id, "✍️ Type the model name:", message_id=mid)
@@ -1343,10 +1391,7 @@ def handle_callback(cb):
                          {"$set": {"user_id": user_id, "lang": code}}, upsert=True)
         label = LANGUAGES[code][0]
         tg("answerCallbackQuery", callback_query_id=cb["id"], text=f"Language set to {label}")
-        tg("editMessageText", chat_id=chat_id, message_id=msg.get("message_id"),
-           text=f"⚙️ Settings\n\n🌐 Language: {label}\n\n"
-                "Choose your reply language below. It applies to all your chats with this bot.",
-           reply_markup=settings_markup(code))
+        send_settings(chat_id, user_id, message_id=msg.get("message_id"))
     if data.startswith("adm:"):
         if user_id != ADMIN_ID:
             return tg("answerCallbackQuery", callback_query_id=cb["id"],
@@ -1457,7 +1502,9 @@ def handle_callback(cb):
                     set_state(user_id, step="manual_model", models=[])
                     edit_or_send(chat_id, f"⚠️ Could not fetch models: {err}\n\nType the exact model name:", message_id=mid)
         elif action == "page":
-            send_model_picker(chat_id, user_id, int(arg), message_id=mid)
+            send_model_picker(chat_id, user_id,
+                              int(arg) if arg.lstrip("-").isdigit() else 0,
+                              message_id=mid)
         elif action == "model":
             st = get_state(user_id)
             models = st.get("models", [])
