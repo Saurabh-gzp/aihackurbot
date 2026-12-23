@@ -225,7 +225,7 @@ def ai_stream(chat_id, user_id, text):
                     if reason:
                         full = "<think>" + reason + "</think>" + full if "<think>" not in full else full.replace("</think>", reason + "</think>", 1)
                     full += delta
-                    if time.time() - last_push > 0.35 and full.strip():
+                    if full.strip() and (time.time() - last_push > 0.35 or (reason and last_push == 0)):
                         think, shown = split_thinking(full)
                         parts = []
                         if think:
