@@ -12,7 +12,8 @@ history = db["history"]    # {user_id, role, content, ts}
 users = db["users"]
 admin_state = db["admin_state"]  # owner-only add/change API flow state
 config = db["config"]
-allowed_chats = db["allowed_chats"]  # groups/channels owner added bot to
+allowed_chats = db["allowed_chats"]
+user_apis = db["user_apis"]  # per-user BYOK APIs {user_id,name,base_url,api_key,model,caps,enabled}  # groups/channels owner added bot to
 DEFAULT_SYSTEM = "You are a helpful AI assistant. Be direct and useful."
 
 def get_system_prompt():
@@ -130,10 +131,44 @@ def settings_markup(current):
 
 def send_settings(chat_id, user_id, message_id=None):
     current = user_lang(user_id)
+    markup = settings_markup(current)
+    markup["inline_keyboard"].append(
+        [{"text": "🔌 My AI (Own API)", "callback_data": "myai", "style": "success"}])
     edit_or_send(chat_id,
          f"⚙️ Settings\n\n🌐 Language: {LANGUAGES[current][0]}\n\n"
          "Choose your reply language below. It applies to all your chats with this bot.",
-         reply_markup=settings_markup(current), message_id=message_id)
+         reply_markup=markup, message_id=message_id)
+
+def send_myai(chat_id, user_id, message_id=None):
+    rows = []
+    for a in user_apis.find({"user_id": user_id}):
+        icon = "🟢" if a.get("enabled") else "🔴"
+        rows.append([{"text": f"{icon} {a['name']} — {a['model']}"[:55],
+                      "callback_data": f"myai:api:{a['name']}"}])
+    rows.append([{"text": "➕ Add My API", "callback_data": "myai:add", "style": "success"}])
+    rows.append([{"text": "⬅️ Settings", "callback_data": "settings"}])
+    edit_or_send(chat_id,
+        "🔌 **My AI**\n\nApni khud ki OpenAI-compatible API lagao aur bina limit ke use karo.\n"
+        "Tumhari API sirf tumhare liye chalegi, kisi aur ko nahi dikhegi.",
+        reply_markup={"inline_keyboard": rows}, message_id=message_id)
+
+def send_myai_detail(chat_id, user_id, name, message_id=None):
+    a = user_apis.find_one({"user_id": user_id, "name": name})
+    if not a:
+        return edit_or_send(chat_id, "❌ API not found.", message_id=message_id)
+    edit_or_send(chat_id,
+        f"🔌 {a['name']}\nModel: {a['model']}\nBase URL: {a['base_url']}\n"
+        f"Key: {mask_key(a['api_key'])}\n"
+        f"🧩 {', '.join(CAP_ICON[c] for c in api_caps(a))}\n"
+        f"{'🟢 Enabled' if a.get('enabled') else '🔴 Disabled'}",
+        reply_markup={"inline_keyboard": [
+            [{"text": "🧪 Test", "callback_data": f"myai:test:{name}", "style": "primary"},
+             {"text": "🤖 Change Model", "callback_data": f"myai:models:{name}", "style": "primary"}],
+            [{"text": "🔴 Disable" if a.get("enabled") else "🟢 Enable",
+              "callback_data": f"myai:toggle:{name}"},
+             {"text": "🗑 Delete", "callback_data": f"myai:del:{name}", "style": "danger"}],
+            [{"text": "⬅️ My AI", "callback_data": "myai"}]]},
+        message_id=message_id)
 
 def ai_stream(chat_id, user_id, text):
     """Stream reply via sendMessageDraft (Bot API 9.5), fallback to normal send."""
@@ -142,7 +177,7 @@ def ai_stream(chat_id, user_id, text):
     msgs += [{"role": h["role"], "content": h["content"]} for h in hist]
     msgs.append({"role": "user", "content": text})
     draft_id = int(time.time() * 1000) % 2000000000
-    for api in ordered_apis("text"):
+    for api in ordered_apis("text", user_id):
         try:
             with requests.post(api["base_url"].rstrip("/") + "/chat/completions",
                 headers={"Authorization": f"Bearer {api['api_key']}"},
@@ -188,7 +223,7 @@ def ai_reply(user_id, text):
     msgs += [{"role": h["role"], "content": h["content"]} for h in hist]
     msgs.append({"role": "user", "content": text})
     last_err = "No API configured. Admin: /addapi name|base_url|api_key|model"
-    for api in ordered_apis("text"):
+    for api in ordered_apis("text", user_id):
         try:
             r = requests.post(api["base_url"].rstrip("/") + "/chat/completions",
                 headers={"Authorization": f"Bearer {api['api_key']}"},
@@ -239,10 +274,16 @@ def detect_caps(model):
 def api_caps(a):
     return a.get("caps") or detect_caps(a.get("model", ""))
 
-def ordered_apis(cap="text"):
+def ordered_apis(cap="text", user_id=None):
     """Default API for category first, then priority order. Only capable ones,
     falling back to all enabled if none marked capable."""
     default = cfg(f"default_{cap}")
+    own = []
+    if user_id:
+        own = list(user_apis.find({"user_id": user_id, "enabled": True}))
+        own = [a for a in own if cap in api_caps(a)] or own
+        if own:
+            return own  # user's own API first, no owner quota used
     all_apis = list(apis.find({"enabled": True}).sort("priority", 1))
     capable = [a for a in all_apis if cap in api_caps(a)]
     pool = capable or all_apis
@@ -601,7 +642,7 @@ def is_member(user_id):
 
 STRINGS = {
  "en": {
-  "welcome": "👋 **Welcome, {name}!**\n\n🤖 **Uncensored AI** — your personal AI assistant, right here on Telegram.\n\n✨ **What I can do:**\n• 💬 Answer any question — English, Hindi or Hinglish\n• 🧠 Remember our conversation\n• 📷 Send a photo, I'll look and tell you\n• 📄 Send a file (.txt), I'll summarize it\n• ⚡ Streaming replies — watch the answer type out\n\n🎁 Your first **{limit} prompts are completely free**. After that, join our channel for unlimited chat.\n\n👇 Just type your question and send it!",
+  "welcome": "👋 **Welcome, {name}!**\n\n🤖 **Uncensored AI** — your personal AI assistant, right here on Telegram.\n\n✨ **What I can do:**\n• 💬 Answer any question — English, Hindi or Hinglish\n• 🧠 Remember our conversation\n• 📷 Send a photo, I'll look and tell you\n• 📄 Send a file (.txt), I'll summarize it\n• ⚡ Streaming replies — watch the answer type out\n\n👇 Just type your question and send it!",
   "help": "❓ **Help — Uncensored AI**\n\n💬 **Chat:** Just type a message, AI will reply.\n📷 **Photo:** Send a photo, write your question in the caption.\n📄 **File:** Send a .txt/.md file to get a summary.\n🔍 **Inline:** Type `@aihackurbot question` in any chat.\n\n⌨️ **Commands:**\n/start — Welcome menu\n/settings — Reply language (English/Hindi/Hinglish/Auto)\n/me — Your profile and free limit\n/export — Download chat history\n/reset — Clear chat history\n/help — This help",
   "join": "🔒 Your free limit is over ({limit} prompts).\n\nTo continue the conversation, join our channel:\n📢 {channel}\n\nAfter joining, tap the ✅ I Joined button.",
   "joined_ok": "✅ Welcome! You can chat unlimited now. Send your message 👇",
@@ -618,7 +659,7 @@ STRINGS = {
   "free_used": "🎁 Free prompts: {used}/{limit} used",
  },
  "hi": {
-  "welcome": "👋 **स्वागत है, {name}!**\n\n🤖 **Uncensored AI** — आपका पर्सनल AI असिस्टेंट, सीधे Telegram पर।\n\n✨ **मैं क्या कर सकता हूँ:**\n• 💬 किसी भी सवाल का जवाब — English, Hindi या Hinglish\n• 🧠 हमारी बातचीत याद रखता हूँ\n• 📷 फोटो भेजो, देखकर बताऊँगा\n• 📄 फाइल (.txt) भेजो, सारांश दूँगा\n• ⚡ स्ट्रीमिंग जवाब — जवाब टाइप होते हुए दिखेगा\n\n🎁 आपके पहले **{limit} प्रॉम्प्ट बिल्कुल मुफ़्त** हैं। उसके बाद चैनल जॉइन करके असीमित चैट करो।\n\n👇 बस अपना सवाल लिखकर भेज दो!",
+  "welcome": "👋 **स्वागत है, {name}!**\n\n🤖 **Uncensored AI** — आपका पर्सनल AI असिस्टेंट, सीधे Telegram पर।\n\n✨ **मैं क्या कर सकता हूँ:**\n• 💬 किसी भी सवाल का जवाब — English, Hindi या Hinglish\n• 🧠 हमारी बातचीत याद रखता हूँ\n• 📷 फोटो भेजो, देखकर बताऊँगा\n• 📄 फाइल (.txt) भेजो, सारांश दूँगा\n• ⚡ स्ट्रीमिंग जवाब — जवाब टाइप होते हुए दिखेगा\n\n👇 बस अपना सवाल लिखकर भेज दो!",
   "help": "❓ **मदद — Uncensored AI**\n\n💬 **चैट:** बस मैसेज लिखो, AI जवाब देगा।\n📷 **फोटो:** फोटो भेजो, कैप्शन में सवाल लिख सकते हो।\n📄 **फाइल:** .txt/.md फाइल भेजो, सारांश मिलेगा।\n🔍 **इनलाइन:** किसी भी चैट में `@aihackurbot सवाल` लिखो।\n\n⌨️ **कमांड:**\n/start — स्वागत मेनू\n/settings — जवाब की भाषा\n/me — आपकी प्रोफ़ाइल और मुफ़्त सीमा\n/export — चैट हिस्ट्री डाउनलोड\n/reset — चैट हिस्ट्री साफ़ करें\n/help — यह मदद",
   "join": "🔒 आपकी मुफ़्त सीमा खत्म हो गई ({limit} प्रॉम्प्ट)।\n\nबातचीत जारी रखने के लिए हमारा चैनल जॉइन करो:\n📢 {channel}\n\nजॉइन करने के बाद ✅ I Joined बटन दबाओ।",
   "joined_ok": "✅ स्वागत है! अब असीमित चैट कर सकते हो। मैसेज भेजो 👇",
@@ -635,7 +676,7 @@ STRINGS = {
   "free_used": "🎁 मुफ़्त प्रॉम्प्ट: {used}/{limit} उपयोग हुए",
  },
  "hinglish": {
-  "welcome": "👋 **Welcome, {name}!**\n\n🤖 **Uncensored AI** — tumhara personal AI assistant, seedha Telegram par.\n\n✨ **Kya kar sakta hoon:**\n• 💬 Kisi bhi sawal ka jawab — English, Hindi ya Hinglish\n• 🧠 Tumhari baat-cheet yaad rakhta hoon\n• 📷 Photo bhejo, dekh kar bataunga\n• 📄 File (.txt) bhejo, summary dunga\n• ⚡ Streaming reply — jawab type hote hue dikhega\n\n🎁 Pehle **{limit} prompts bilkul free** hain. Uske baad channel join karke unlimited chat karo.\n\n👇 Bas apna sawal likh kar bhej do!",
+  "welcome": "👋 **Welcome, {name}!**\n\n🤖 **Uncensored AI** — tumhara personal AI assistant, seedha Telegram par.\n\n✨ **Kya kar sakta hoon:**\n• 💬 Kisi bhi sawal ka jawab — English, Hindi ya Hinglish\n• 🧠 Tumhari baat-cheet yaad rakhta hoon\n• 📷 Photo bhejo, dekh kar bataunga\n• 📄 File (.txt) bhejo, summary dunga\n• ⚡ Streaming reply — jawab type hote hue dikhega\n\n👇 Bas apna sawal likh kar bhej do!",
   "help": "❓ **Help — Uncensored AI**\n\n💬 **Chat:** Bas message likho, AI jawab dega.\n📷 **Photo:** Photo bhejo, caption me sawal likh sakte ho.\n📄 **File:** .txt/.md file bhejo, summary milega.\n🔍 **Inline:** Kisi bhi chat me `@aihackurbot sawal` likho.\n\n⌨️ **Commands:**\n/start — Welcome menu\n/settings — Reply language\n/me — Apni profile aur free limit\n/export — Chat history download\n/reset — Chat history clear\n/help — Ye help",
   "join": "🔒 Free limit khatam ho gayi ({limit} prompts).\n\nConversation continue rakhne ke liye hamara channel join karo:\n📢 {channel}\n\nJoin karne ke baad ✅ I Joined button dabao.",
   "joined_ok": "✅ Welcome! Ab unlimited chat kar sakte ho. Message bhejo 👇",
@@ -743,7 +784,7 @@ def handle(msg):
                         {"type": "text", "text": caption},
                         {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}]}]
             done = False
-            for api in ordered_apis("vision"):
+            for api in ordered_apis("vision", user_id):
                 try:
                     r = requests.post(api["base_url"].rstrip("/") + "/chat/completions",
                         headers={"Authorization": f"Bearer {api['api_key']}"},
@@ -758,7 +799,7 @@ def handle(msg):
         except Exception as e:
             send(chat_id, f"⚠️ Photo error: {str(e)[:150]}")
         return
-    if msg.get("document") and user_id and user_id != ADMIN_ID:
+    if msg.get("document") and user_id:
         doc = msg["document"]
         if not doc.get("file_name", "").lower().endswith((".txt", ".md")):
             return send(chat_id, tr(user_id, "file_type"))
@@ -789,7 +830,7 @@ def handle(msg):
             f = tg("getFile", file_id=media["file_id"])["result"]
             audio = requests.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{f['file_path']}", timeout=30).content
             transcript = None
-            for api in ordered_apis("audio"):
+            for api in ordered_apis("audio", user_id):
                 if "audio" not in api_caps(api):
                     continue
                 try:
@@ -840,7 +881,7 @@ def handle(msg):
                 return send_join(chat_id, user_id)
             users.update_one({"user_id": user_id}, {"$inc": {"prompt_count": 1}})
         tg("sendChatAction", chat_id=chat_id, action="upload_photo")
-        for api in ordered_apis("image"):
+        for api in ordered_apis("image", user_id):
             if "image" not in api_caps(api):
                 continue
             try:
@@ -864,7 +905,7 @@ def handle(msg):
         if not prompt:
             return send(chat_id, "🔊 Usage: /speak hello, how are you")
         tg("sendChatAction", chat_id=chat_id, action="record_voice")
-        for api in ordered_apis("voice"):
+        for api in ordered_apis("voice", user_id):
             if "voice" not in api_caps(api):
                 continue
             try:
@@ -901,6 +942,10 @@ def handle(msg):
         return send(chat_id, tr(user_id, "cleared"))
     if text.startswith("/") and user_id == ADMIN_ID:
         return admin_cmd(chat_id, text)
+    if text.startswith("/"):
+        return send(chat_id, "❓ Unknown command. /help dekho.")
+    if handle_myai_text(msg):
+        return
     if user_id == ADMIN_ID and handle_admin_text(msg):
         return
     if user_id != ADMIN_ID:
@@ -914,7 +959,7 @@ def handle(msg):
             return send(chat_id, tr(user_id, "flood"))
         users.update_one({"user_id": user_id}, {"$set": {"last_ts": now}})
         count = u.get("prompt_count", 0)
-        if count >= free_limit() and not is_member(user_id):
+        if count >= free_limit() and not is_member(user_id) and not user_apis.find_one({"user_id": user_id, "enabled": True}):
             return send_join(chat_id, user_id)
         users.update_one({"user_id": user_id}, {"$inc": {"prompt_count": 1}})
     tg("setMessageReaction", chat_id=chat_id, message_id=msg["message_id"],
@@ -922,6 +967,72 @@ def handle(msg):
     tg("sendChatAction", chat_id=chat_id, action="typing")
     if not ai_stream(chat_id, user_id, text):
         send(chat_id, ai_reply(user_id, text))
+
+def send_myai_picker(chat_id, user_id, page=0, message_id=None):
+    st = get_state(user_id); models = st.get("models", [])
+    pages = max(1, (len(models) + MODELS_PER_PAGE - 1) // MODELS_PER_PAGE)
+    page = min(max(page, 0), pages - 1); set_state(user_id, page=page)
+    rows = [[{"text": m[:55], "callback_data": f"myai:model:{i}"}]
+            for i, m in enumerate(models[page*MODELS_PER_PAGE:(page+1)*MODELS_PER_PAGE],
+                                  start=page*MODELS_PER_PAGE)]
+    nav = []
+    if page > 0: nav.append({"text": "⬅️ Prev", "callback_data": f"myai:page:{page-1}"})
+    if page < pages - 1: nav.append({"text": "Next ➡️", "callback_data": f"myai:page:{page+1}"})
+    if nav: rows.append(nav)
+    rows.append([{"text": "✍️ Type model manually", "callback_data": "myai:manual"}])
+    edit_or_send(chat_id, f"🤖 Model choose karo ({len(models)} models, page {page+1}/{pages})",
+                 reply_markup={"inline_keyboard": rows}, message_id=message_id)
+
+def finish_myai(chat_id, user_id, model, message_id=None):
+    st = get_state(user_id)
+    edit_or_send(chat_id, f"🧪 Testing '{model}'…", message_id=message_id)
+    ok, detail = test_api(st["base_url"], st["api_key"], model)
+    if not ok:
+        return edit_or_send(chat_id, f"❌ Test failed:\n{detail}\n\nDusra model choose karo ya /cancel",
+                            message_id=message_id)
+    user_apis.update_one({"user_id": user_id, "name": st["name"]},
+        {"$set": {"user_id": user_id, "name": st["name"], "base_url": st["base_url"],
+                  "api_key": st["api_key"], "model": model, "caps": detect_caps(model),
+                  "enabled": True}}, upsert=True)
+    clear_state(user_id)
+    send(chat_id, f"✅ Tumhari API '{st['name']}' lag gayi! Ab tumhari chat tumhare model par chalegi, bina limit.")
+    send_myai_detail(chat_id, user_id, st["name"])
+
+def handle_myai_text(msg):
+    chat_id = msg["chat"]["id"]; user_id = msg["from"]["id"]
+    text = (msg.get("text") or "").strip()
+    st = get_state(user_id)
+    if not st or not str(st.get("step", "")).startswith("myai") or text.startswith("/"):
+        return False
+    step = st["step"]
+    if step == "myai_name":
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,30}", text):
+            send(chat_id, "❌ Naam me sirf letters, numbers, - aur _ (max 30):"); return True
+        set_state(user_id, step="myai_base", name=text)
+        send(chat_id, "➕ Add My API (2/4)\n\nBase URL bhejo (OpenAI-compatible).\nExample: https://api.openai.com/v1")
+        return True
+    if step == "myai_base":
+        base = normalize_base(text)
+        if not base.startswith(("http://", "https://")):
+            send(chat_id, "❌ Base URL https:// se shuru hona chahiye:"); return True
+        set_state(user_id, step="myai_key", base_url=base)
+        send(chat_id, "➕ Add My API (3/4)\n\nApni API key bhejo. Key wala message main delete kar dunga.")
+        return True
+    if step == "myai_key":
+        tg("deleteMessage", chat_id=chat_id, message_id=msg["message_id"])
+        set_state(user_id, step="myai_pick", api_key=text)
+        models, err = fetch_models(st["base_url"], text)
+        if not models:
+            set_state(user_id, step="myai_model")
+            send(chat_id, f"➕ Add My API (4/4)\n\nModels fetch nahi hue ({err}). Model naam type karke bhejo:")
+            return True
+        set_state(user_id, models=models, page=0)
+        send_myai_picker(chat_id, user_id, 0)
+        return True
+    if step == "myai_model":
+        finish_myai(chat_id, user_id, text)
+        return True
+    return False
 
 def handle_callback(cb):
     data = cb.get("data", "")
@@ -931,7 +1042,9 @@ def handle_callback(cb):
         tg("answerCallbackQuery", callback_query_id=cb["id"], text="🔄 Regenerating...")
         u = users.find_one({"user_id": uid}) or {}
         last = u.get("last_prompt")
-        if last and (uid == ADMIN_ID or is_member(uid) or u.get("prompt_count", 0) <= free_limit()):
+        if last and (uid == ADMIN_ID or is_member(uid) or u.get("prompt_count", 0) < free_limit()):
+            if uid != ADMIN_ID and not is_member(uid):
+                users.update_one({"user_id": uid}, {"$inc": {"prompt_count": 1}})
             if not ai_stream(cid, uid, last):
                 send(cid, ai_reply(uid, last))
         return
@@ -968,6 +1081,48 @@ def handle_callback(cb):
             reply_markup={"inline_keyboard":[[{"text":"⚙️ Settings","callback_data":"settings","style":"primary"},
                                               {"text":"❓ Help","callback_data":"help","style":"primary"}]]},
             message_id=mid)
+    if data == "myai" or data.startswith("myai:"):
+        tg("answerCallbackQuery", callback_query_id=cb["id"])
+        if data == "myai":
+            return send_myai(chat_id, user_id, message_id=mid)
+        parts = data.split(":", 2); action = parts[1]; arg = parts[2] if len(parts) > 2 else ""
+        if action == "add":
+            set_state(user_id, step="myai_name")
+            return edit_or_send(chat_id, "➕ Add My API (1/4)\n\nAPI ka naam bhejo, jaise: myapi", message_id=mid)
+        if action == "api":
+            return send_myai_detail(chat_id, user_id, arg, message_id=mid)
+        if action == "toggle":
+            a = user_apis.find_one({"user_id": user_id, "name": arg})
+            if a:
+                user_apis.update_one({"user_id": user_id, "name": arg},
+                                     {"$set": {"enabled": not a.get("enabled")}})
+            return send_myai_detail(chat_id, user_id, arg, message_id=mid)
+        if action == "del":
+            user_apis.delete_one({"user_id": user_id, "name": arg})
+            return send_myai(chat_id, user_id, message_id=mid)
+        if action == "test":
+            a = user_apis.find_one({"user_id": user_id, "name": arg})
+            ok, detail = test_api(a["base_url"], a["api_key"], a["model"]) if a else (False, "not found")
+            return edit_or_send(chat_id, f"{'✅ Working' if ok else '❌ Failed'}: {detail}",
+                reply_markup={"inline_keyboard":[[{"text":"⬅️ Back","callback_data":f"myai:api:{arg}"}]]},
+                message_id=mid)
+        if action == "models":
+            a = user_apis.find_one({"user_id": user_id, "name": arg})
+            models, err = fetch_models(a["base_url"], a["api_key"]) if a else ([], "not found")
+            if not models:
+                return edit_or_send(chat_id, f"❌ Models fetch nahi hue: {err}\nModel naam type karke bhejo:",
+                    message_id=mid) or set_state(user_id, step="myai_model", name=arg)
+            set_state(user_id, step="myai_pick", name=arg, models=models, page=0)
+            return send_myai_picker(chat_id, user_id, 0, message_id=mid)
+        if action == "page":
+            return send_myai_picker(chat_id, user_id, int(arg), message_id=mid)
+        if action == "model":
+            st = get_state(user_id); model = st["models"][int(arg)]
+            return finish_myai(chat_id, user_id, model, message_id=mid)
+        if action == "manual":
+            set_state(user_id, step="myai_model", name=get_state(user_id).get("name"))
+            return edit_or_send(chat_id, "✍️ Model naam type karke bhejo:", message_id=mid)
+        return
     if data == "settings":
         tg("answerCallbackQuery", callback_query_id=cb["id"])
         return send_settings(chat_id, user_id, message_id=mid)
@@ -1135,6 +1290,18 @@ def handle_guest(msg):
     user_id = msg.get("from", {}).get("id")
     if not text or not gid:
         return
+    if user_id != ADMIN_ID:
+        u = users.find_one({"user_id": user_id}) or {}
+        if u.get("banned") or cfg("maintenance", False):
+            return
+        if u.get("prompt_count", 0) >= free_limit() and not is_member(user_id):
+            text = None
+            reply = f"🔒 Free limit over. Join {channel_name()} and chat unlimited with @aihackurbot"
+            tg("answerGuestQuery", guest_query_id=gid, result={
+                "type": "article", "id": "1", "title": "🔒 Join channel",
+                "input_message_content": {"message_text": reply}})
+            return
+        users.update_one({"user_id": user_id}, {"$inc": {"prompt_count": 1}}, upsert=True)
     reply = ai_reply(user_id, text)
     tg("answerGuestQuery", guest_query_id=gid, result={
         "type": "article", "id": "1", "title": "🤖 Uncensored AI",
@@ -1145,9 +1312,20 @@ def handle_guest(msg):
 
 def handle_inline(q):
     text = (q.get("query") or "").strip()
-    if len(text) < 3:
-        return
+    if len(text) < 10 or not text.endswith("?"):
+        return  # only answer complete questions, not every keystroke
     user_id = q.get("from", {}).get("id")
+    if user_id != ADMIN_ID:
+        u = users.find_one({"user_id": user_id}) or {}
+        if u.get("banned") or cfg("maintenance", False):
+            return
+        if u.get("prompt_count", 0) >= free_limit() and not is_member(user_id):
+            tg("answerInlineQuery", inline_query_id=q["id"], cache_time=0, results=[{
+                "type": "article", "id": "join", "title": "🔒 Join channel for unlimited chat",
+                "description": channel_name(),
+                "input_message_content": {"message_text": f"Join {channel_name()} and chat with @aihackurbot"}}])
+            return
+        users.update_one({"user_id": user_id}, {"$inc": {"prompt_count": 1}}, upsert=True)
     reply = ai_reply(user_id, text)
     tg("answerInlineQuery", inline_query_id=q["id"], cache_time=0, results=[{
         "type": "article", "id": "1", "title": "🤖 AI Reply",
