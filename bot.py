@@ -417,14 +417,21 @@ def send_model_switcher(chat_id, user_id, message_id=None):
     keys = [f"{e['base']}|{e['model']}" for e in entries]
     rows = [[{"text": ("✅ " if pref not in keys else "") + "✨ Auto (default)",
               "callback_data": "model:set:auto"}]]
+    pref_entry = next((e for i, e in enumerate(entries)
+                       if pref == keys[i]), None)
     for i, e in enumerate(entries):
-        label = f"{e['provider']} • {e['display']}"
+        label = f"{PURPOSE_ICON[e['purpose']]} {e['provider']} • {e['display']}"
         rows.append([{"text": ("✅ " if pref == keys[i] else "") + label[:55],
                       "callback_data": f"model:set:{i}"}])
     rows.append([{"text": "⬅️ Settings", "callback_data": "settings"}])
+    hint = ("\n\n🎨 Image model selected: send a prompt to CREATE an image, "
+            "or send a photo with a caption to EDIT it."
+            if pref_entry and pref_entry["purpose"] == "image" else "")
     edit_or_send(chat_id,
         "🤖 Model\n\nChoose which model answers you. "
-        "Auto uses the bot default. If your model is busy, bot falls back automatically.",
+        "Auto uses the bot default. If your model is busy, bot falls back automatically.\n"
+        "💬 chat · 👁 vision · 🎨 image create/edit · 🎙 voice · 🔊 transcription"
+        + hint,
         reply_markup={"inline_keyboard": rows}, message_id=message_id)
 
 def myai_groups(user_id):
@@ -1209,8 +1216,69 @@ def ai_reply(user_id, text, hist_key=None, store=True):
 
 
 # ---------- Model capabilities & category defaults ----------
-CAPS = ["text", "vision", "audio", "voice", "video"]
-CAP_ICON = {"text": "💬 Text", "vision": "📷 Vision", "audio": "🎧 Audio", "voice": "🔊 Voice Gen", "video": "🎬 Video"}
+CAPS = ["text", "vision", "image", "audio", "voice", "video"]
+CAP_ICON = {"text": "💬 Text", "vision": "📷 Vision", "image": "🎨 Image",
+            "audio": "🎧 Audio", "voice": "🔊 Voice Gen", "video": "🎬 Video"}
+
+# Per-model purpose: what job a model is FOR. Owner assigns it in
+# 🎛 Models shown to users; stored on the visible_models entry.
+# Routing obeys it: an image model is NEVER tried as a chat model.
+PURPOSES = ["chat", "vision", "image", "tts", "stt"]
+PURPOSE_ICON = {"chat": "💬", "vision": "👁", "image": "🎨",
+                "tts": "🎙", "stt": "🔊"}
+PURPOSE_LABEL = {"chat": "💬 Chat", "vision": "👁 Vision",
+                 "image": "🎨 Image Create/Edit", "tts": "🎙 Voice/TTS",
+                 "stt": "🔊 Transcription"}
+PURPOSE_DESC = {
+    "chat": "text replies (photo too if the model can see)",
+    "vision": "understand photos/videos + chat",
+    "image": "create a new image / edit a sent photo",
+    "tts": "text-to-voice replies",
+    "stt": "voice-to-text transcription",
+}
+
+def detect_purpose(model):
+    """Auto-detect a model's purpose from its name (owner can override)."""
+    m = (model or "").lower()
+    if any(k in m for k in ("whisper", "transcribe", "speech-to-text",
+                            "parakeet", "canary")) or \
+            re.search(r"(^|[-_/])stt($|[-_/])", m) or \
+            re.search(r"(^|[-_/])asr($|[-_/])", m):
+        return "stt"
+    if any(k in m for k in ("tts", "text-to-speech", "eleven", "kokoro",
+                            "orpheus", "playht")) or \
+            re.search(r"(^|[-_/])voice($|[-_/])", m):
+        return "tts"
+    if any(k in m for k in ("sensenova-u", "image", "flux", "dall",
+                            "imagen", "stable-diffusion", "sdxl",
+                            "midjourney", "ideogram", "recraft",
+                            "seedream", "kontext", "nanobanana",
+                            "nano-banana")) or \
+            re.search(r"(^|[-_/])u1([.\-_/]|$)", m):
+        return "image"
+    if any(k in m for k in ("vision", "llava", "pixtral", "minicpm-v",
+                            "glm-4v", "kimi-vl", "aya-vision")) or \
+            re.search(r"(^|[-_/])vl($|[-_/])", m) or "-vl" in m:
+        return "vision"
+    return "chat"
+
+def purpose_allows(purpose, caps, cap):
+    """May a model with this purpose serve a request of category `cap`?
+    Non-chat purposes are hard-excluded from chat/vision routing."""
+    caps = caps or []
+    if cap == "text":
+        return purpose in ("chat", "vision")
+    if cap == "vision":
+        return purpose == "vision" or (purpose == "chat" and "vision" in caps)
+    if cap == "image":
+        return purpose == "image"
+    if cap == "voice":   # TTS
+        return purpose == "tts" or (purpose == "chat" and "voice" in caps)
+    if cap == "audio":   # STT
+        return purpose == "stt" or (purpose == "chat" and "audio" in caps)
+    if cap == "video":
+        return purpose == "chat" and "video" in caps
+    return purpose == "chat"
 
 def detect_caps(model):
     """Guess capabilities from model name. Owner can override in panel."""
@@ -1221,7 +1289,8 @@ def detect_caps(model):
                             "llava", "qwen2-vl", "qwen2.5-vl", "qwen3-vl", "pixtral",
                             "command-a-plus", "command-a-vision", "aya-vision",
                             "multimodal", "omni", "kimi-vl", "glm-4v", "minicpm-v",
-                            "qwen4", "qwen3.8", "gemma-4", "gemma-3", "llama-4")):
+                            "qwen4", "qwen3.8", "gemma-4", "gemma-3", "llama-4",
+                            "sensenova-6")):
         caps.add("vision")
     if any(k in m for k in ("whisper", "transcribe", "stt", "speech-to-text", "asr",
                             "parakeet", "canary")):
@@ -1233,6 +1302,8 @@ def detect_caps(model):
         caps = {"video"}
     if any(k in m for k in ("omni", "gpt-4o", "gemini")):
         caps.add("audio")
+    if detect_purpose(model) == "image":
+        caps = {"image"}
     return sorted(caps)
 
 def api_caps(a):
@@ -1269,10 +1340,14 @@ def _build_attempts(all_docs, visible, cap, pref=None, default_name=None,
             order.append(a["base_url"])
         groups[a["base_url"]].append(a)
     vis_by_base = {}
+    purpose_by = {}
     for e in visible or []:
         vis_by_base.setdefault(e["base"], [])
         if e["model"] not in vis_by_base[e["base"]]:
             vis_by_base[e["base"]].append(e["model"])
+        p = e.get("purpose")
+        purpose_by[(e["base"], e["model"])] = \
+            p if p in PURPOSES else detect_purpose(e["model"])
 
     def model_caps(base, model):
         caps = set()
@@ -1288,7 +1363,14 @@ def _build_attempts(all_docs, visible, cap, pref=None, default_name=None,
                 primary.append(a["model"])
         return primary, vis_by_base.get(base, [])
 
-    any_capable = any(cap in model_caps(base, m)
+    def model_purpose(base, model):
+        return purpose_by.get((base, model)) or detect_purpose(model)
+
+    def model_ok(base, model):
+        return purpose_allows(model_purpose(base, model),
+                              model_caps(base, model), cap)
+
+    any_capable = any(model_ok(base, m)
                       for base in order
                       for m in candidate_models(base)[0] + candidate_models(base)[1])
     # provider order: user pref, then category default, then priority
@@ -1317,9 +1399,14 @@ def _build_attempts(all_docs, visible, cap, pref=None, default_name=None,
                      + primary[1:]
             models = list(dict.fromkeys(models))
         if any_capable:
-            models = [m for m in models if cap in model_caps(base, m)]
+            models = [m for m in models if model_ok(base, m)]
+        elif cap in ("text", "vision"):
+            # No fully-capable model: old primary fallback, but NEVER an
+            # image/tts/stt model for chat or vision.
+            models = [m for m in models if m in primary
+                      and model_purpose(base, m) in ("chat", "vision")]
         else:
-            models = [m for m in models if m in primary]  # old fallback
+            models = []  # image/tts/stt: no purpose match = no attempt
         if not models:
             continue
         keys = [a for a in gdocs if (a.get("cooldown_until") or 0) <= now] \
@@ -1335,6 +1422,7 @@ def _build_attempts(all_docs, visible, cap, pref=None, default_name=None,
             for i in range(per_model):
                 key = rotated[(cursor + i) % len(rotated)]
                 attempts.append({**key, "model": model, "caps": caps,
+                                 "purpose": model_purpose(base, model),
                                  "context_length": key.get("context_length")
                                  if model == key["model"] else None})
             cursor += per_model
@@ -1352,15 +1440,22 @@ def ordered_apis(cap="text", user_id=None):
     req_id = _req_counter
     default = cfg(f"default_{cap}")
     if user_id:
-        own = list(user_apis.find({"user_id": user_id, "enabled": True}))
-        own = [a for a in own if cap in api_caps(a)] or own
+        own_all = list(user_apis.find({"user_id": user_id, "enabled": True}))
+        own = [a for a in own_all
+               if purpose_allows(detect_purpose(a["model"]),
+                                 api_caps(a), cap)]
+        if not own and cap in ("text", "vision"):
+            # BYOK chat model fallback (old behaviour), never image/tts/stt
+            own = [a for a in own_all
+                   if detect_purpose(a["model"]) in ("chat", "vision")]
         if own:
             if len(own) > 1:  # rotate user's own keys like owner keys
                 _rr_own = (_rr_own + 1) % len(own)
                 own = own[_rr_own:] + own[:_rr_own]
             # user's own API first, no owner quota used
-            return _stamp_attempts([dict(a) for a in _drop_cooled(own)][:40],
-                                   req_id)
+            return _stamp_attempts(
+                [dict(a, purpose=detect_purpose(a["model"]))
+                 for a in _drop_cooled(own)][:40], req_id)
     all_docs = list(apis.find({"enabled": True}).sort("priority", 1))
     if not all_docs:
         return []
@@ -1371,9 +1466,21 @@ def ordered_apis(cap="text", user_id=None):
         if raw and "|" in raw:
             pbase, pmodel = raw.rsplit("|", 1)
             # hidden/disabled/deleted pref silently = auto
-            if any(e["base"] == pbase and e["model"] == pmodel
-                   for e in visible_models()):
+            entry = next((e for e in visible_models()
+                          if e["base"] == pbase and e["model"] == pmodel), None)
+            if entry and purpose_allows(
+                    entry.get("purpose") or detect_purpose(pmodel),
+                    detect_caps(pmodel), cap):
                 pref = (pbase, pmodel)
+    if cap == "image" and not pref:
+        # owner-starred default image model (base|model in config)
+        raw_def = cfg("default_image_model") or ""
+        if "|" in raw_def:
+            dbase, dmodel = raw_def.rsplit("|", 1)
+            if any(e["base"] == dbase and e["model"] == dmodel
+                   and (e.get("purpose") or detect_purpose(dmodel)) == "image"
+                   for e in visible_models()):
+                pref = (dbase, dmodel)
     _rr += 1
     return _build_attempts(all_docs, visible_models(), cap, pref=pref,
                            default_name=default, rr=_rr, req_id=req_id)
@@ -1566,22 +1673,27 @@ def visible_providers():
     return list(v) if isinstance(v, list) else []
 
 def visible_models():
-    """Models shown in user switcher: [{base, model, display}].
+    """Models shown in user switcher: [{base, model, display, purpose}].
+    Purpose defaults to auto-detect for old entries (backward compatible).
     Migrates legacy visible_providers ("base|model") on read."""
     v = cfg("visible_models", None)
     if isinstance(v, list) and v:
         out = []
         for e in v:
             if isinstance(e, dict) and e.get("base") and e.get("model"):
+                p = e.get("purpose")
                 out.append({"base": e["base"], "model": e["model"],
-                            "display": e.get("display") or e["model"]})
+                            "display": e.get("display") or e["model"],
+                            "purpose": p if p in PURPOSES
+                            else detect_purpose(e["model"])})
         if out:
             return out
     out = []
     for key in visible_providers():
         if "|" in key:
             base, model = key.rsplit("|", 1)
-            out.append({"base": base, "model": model, "display": model})
+            out.append({"base": base, "model": model, "display": model,
+                        "purpose": detect_purpose(model)})
     return out
 
 def save_visible_models(entries):
@@ -1591,8 +1703,11 @@ def save_visible_models(entries):
         k = (e["base"], e["model"])
         if k not in seen:
             seen.add(k)
+            p = e.get("purpose")
             out.append({"base": e["base"], "model": e["model"],
-                        "display": e.get("display") or e["model"]})
+                        "display": e.get("display") or e["model"],
+                        "purpose": p if p in PURPOSES
+                        else detect_purpose(e["model"])})
     set_cfg("visible_models", out)
     set_cfg("visible_providers", [f"{e['base']}|{e['model']}" for e in out])
     return out
@@ -1613,7 +1728,8 @@ def toggle_visible_model(base, model):
         entries = [e for e in entries
                    if not (e["base"] == base and e["model"] == model)]
     else:
-        entries.append({"base": base, "model": model, "display": model})
+        entries.append({"base": base, "model": model, "display": model,
+                        "purpose": detect_purpose(model)})
     return save_visible_models(entries)
 
 def group_of(name):
@@ -1714,21 +1830,26 @@ def send_visible_models_screen(chat_id, user_id, prov_name, page=0,
             models = models or [first["model"]]
     set_state(user_id, step="visible_models", vm_prov=first["name"],
               vm_base=first["base_url"], vm_models=models, vm_page=page)
-    shown = {e["model"]: e["display"] for e in visible_models()
+    shown = {e["model"]: e for e in visible_models()
              if e["base"] == first["base_url"]}
+    default_img = cfg("default_image_model") or ""
     pages = max(1, (len(models) + MODELS_PER_PAGE - 1) // MODELS_PER_PAGE)
     page = min(max(page, 0), pages - 1)
     rows = []
     for i, m in enumerate(models[page * MODELS_PER_PAGE:(page + 1) * MODELS_PER_PAGE],
                           start=page * MODELS_PER_PAGE):
         on = m in shown
-        label = shown[m] if on else m
-        if on and shown[m] != m:
-            label = f"{shown[m]} ({m})"
-        row = [{"text": f"{'✅' if on else '⬜'} {label}"[:52],
+        purpose = shown[m]["purpose"] if on else detect_purpose(m)
+        label = shown[m]["display"] if on else m
+        if on and shown[m]["display"] != m:
+            label = f"{shown[m]['display']} ({m})"
+        star = "⭐" if default_img == f"{first['base_url']}|{m}" else ""
+        row = [{"text": f"{'✅' if on else '⬜'} {PURPOSE_ICON[purpose]}{star} {label}"[:44],
                 "callback_data": f"adm:mv:{i}"}]
         if on:
-            row.append({"text": "✏️ Rename", "callback_data": f"adm:mr:{i}"})
+            row.append({"text": f"{PURPOSE_ICON[purpose]} Purpose",
+                        "callback_data": f"adm:mpurp:{i}"})
+            row.append({"text": "✏️", "callback_data": f"adm:mr:{i}"})
         rows.append(row)
     nav = []
     if page > 0:
@@ -1744,8 +1865,46 @@ def send_visible_models_screen(chat_id, user_id, prov_name, page=0,
     edit_or_send(chat_id,
         f"🎛 {provider_name(prov_name)} — models shown to users\n\n"
         f"{len(shown)} shown • {len(models)} models • page {page + 1}/{pages}\n"
-        "Tap ✅/⬜ to show/hide. ✏️ Rename sets the name users see "
-        "(real model stays hidden).",
+        "Tap ✅/⬜ to show/hide. Purpose = what this model is FOR "
+        "(💬 chat · 👁 vision · 🎨 image · 🎙 voice · 🔊 transcription) — "
+        "routing obeys it. ✏️ sets the name users see.",
+        reply_markup={"inline_keyboard": rows}, message_id=message_id)
+
+def send_purpose_screen(chat_id, user_id, idx, message_id=None):
+    """Owner: assign what job one shown model is for (+ ⭐ image default)."""
+    st = get_state(user_id)
+    models = st.get("vm_models") or []
+    base = st.get("vm_base")
+    if not (0 <= idx < len(models)) or not base:
+        return edit_or_send(chat_id, "❌ Session expired. Open the provider again.",
+                            message_id=message_id)
+    model = models[idx]
+    entry = next((e for e in visible_models()
+                  if e["base"] == base and e["model"] == model), None)
+    if not entry:
+        return edit_or_send(chat_id, "❌ Show this model to users first (✅), "
+                                     "then set its purpose.",
+                            message_id=message_id)
+    cur = entry["purpose"]
+    is_def = (cfg("default_image_model") or "") == f"{base}|{model}"
+    rows = [[{"text": f"{'✅' if cur == p else '⬜'} {PURPOSE_LABEL[p]}",
+              "callback_data": f"adm:mpset:{idx}:{p}"}] for p in PURPOSES]
+    if cur == "image":
+        rows.append([{"text": "⭐ Default image model ✅" if is_def
+                      else "⭐ Make default image model",
+                      "callback_data": f"adm:mpdef:{idx}",
+                      "style": "success"}])
+    rows.append([{"text": "⬅️ Back to models",
+                  "callback_data": f"adm:mpage:{st.get('vm_page', 0)}"}])
+    edit_or_send(chat_id,
+        f"🎯 Purpose — {entry['display']}\n"
+        f"Real model: {model}\n\n"
+        "Choose what this model is FOR. Bot routing obeys it:\n"
+        + "\n".join(f"{PURPOSE_LABEL[p]} — {PURPOSE_DESC[p]}"
+                     for p in PURPOSES)
+        + ("\n\n⭐ Default image model is used for photo 'edit:' "
+           "requests when the user has not picked an image model."
+           if cur == "image" else ""),
         reply_markup={"inline_keyboard": rows}, message_id=message_id)
 
 def send_api_detail(chat_id, name, message_id=None):
@@ -1800,6 +1959,8 @@ def finish_model_choice(chat_id, user_id, model, message_id=None):
             if e["base"] == st["base_url"] and e["model"] == st.get("old_model"):
                 if e["display"] == e["model"]:
                     e["display"] = model
+                if e.get("purpose") == detect_purpose(e["model"]):
+                    e["purpose"] = detect_purpose(model)
                 e["model"] = model
         save_visible_models(entries)
         clear_state(user_id)
@@ -1948,7 +2109,8 @@ def handle_admin_text(msg):
         base = st.get("vm_base")
         entries = visible_models()
         if not any(e["base"] == base and e["model"] == model for e in entries):
-            entries.append({"base": base, "model": model, "display": model})
+            entries.append({"base": base, "model": model, "display": model,
+                            "purpose": detect_purpose(model)})
             save_visible_models(entries)
         models = st.get("vm_models") or []
         if model not in models:
@@ -2090,7 +2252,7 @@ def count_prompt(user_id):
 STRINGS = {
  "en": {
   "welcome": "👋 **Welcome, {name}**\n\n🤖 **Uncensored AI**\nYour personal AI assistant on Telegram.\n\n💬 Chat  •  📷 Photos  •  📄 Files  •  🎙 Voice\n\nType your question below 👇",
-  "help": "❓ **Help**\n\n💬 **Chat** — type any question\n📷 **Photo/Video** — send with your question\n📄 **File** — send pdf/docx/txt/code for a summary\n🎙 **Voice** — send a voice message\n🔍 **Inline** — `@aihackurbot question` in any chat\n🔌 **My AI** — Settings → add your own API\n\n⌨️ /start  /settings  /me  /export  /reset",
+  "help": "❓ **Help**\n\n💬 **Chat** — type any question\n📷 **Photo/Video** — send with your question\n🎨 **Image** — pick a 🎨 model in 🤖 Model and send a prompt, or send a photo with caption `edit: make it night`\n📄 **File** — send pdf/docx/txt/code for a summary\n🎙 **Voice** — send a voice message\n🔍 **Inline** — `@aihackurbot question` in any chat\n🔌 **My AI** — Settings → add your own API\n\n⌨️ /start  /settings  /me  /export  /reset",
   "join": "🔒 Your free limit is over ({limit} prompts).\n\nTo continue the conversation, join our channel:\n📢 {channel}\n\nAfter joining, tap the ✅ I Joined button.",
   "joined_ok": "✅ Welcome! You can chat unlimited now. Send your message 👇",
   "chat_start": "💬 **Let's get started!**\n\nType your question and send it — I'll reply right away. 👇",
@@ -2144,7 +2306,8 @@ def speak_text(chat_id, user_id, text):
     """TTS via voice-capable API. Returns True if voice sent."""
     attempts = ordered_apis("voice", user_id)
     for api in attempts:
-        if "voice" not in api_caps(api):
+        if not purpose_allows(api.get("purpose") or detect_purpose(api["model"]),
+                              api_caps(api), "voice"):
             continue
         t0 = time.time()
         try:
@@ -2300,6 +2463,188 @@ def _vision_reply(chat_id, user_id, hist_key, caption, raw_images, label):
         _flush_provider_failures(vision_attempts[0].get("_req_id"))
     return None
 
+# ---------- 🎨 Image create/edit (purpose=image models) ----------
+def user_pref_entry(user_id):
+    """User's selected visible model entry (with purpose), or None."""
+    raw = (users.find_one({"user_id": user_id}, {"model_pref": 1})
+           or {}).get("model_pref")
+    if raw and "|" in raw:
+        base, model = raw.rsplit("|", 1)
+        return next((e for e in visible_models()
+                     if e["base"] == base and e["model"] == model), None)
+    return None
+
+def parse_edit_caption(caption):
+    """'edit: make it night' / 'edit make it night' -> prompt, else None."""
+    m = re.match(r"^edit\s*(?:[:\-]\s*|\s+)(.+)$", (caption or "").strip(),
+                 flags=re.I | re.S)
+    return m.group(1).strip() if m and m.group(1).strip() else None
+
+def image_model_available(user_id=None):
+    """Any usable image-purpose model? (selected / ⭐ default / shown /
+    provider primary auto-detected as image)."""
+    pref = user_pref_entry(user_id) if user_id else None
+    if pref and pref["purpose"] == "image":
+        return True
+    if cfg("default_image_model"):
+        return True
+    if any(e["purpose"] == "image" for e in visible_model_entries()):
+        return True
+    return any(detect_purpose(a["model"]) == "image"
+               for a in apis.find({"enabled": True}, {"model": 1}))
+
+def _extract_image_bytes(data):
+    """OpenAI-style images response -> image bytes (b64 or url), or None."""
+    import base64
+    cands = []
+    if isinstance(data, dict):
+        for item in (data.get("data") or []):
+            if isinstance(item, dict):
+                cands.append(item)
+        cands.append(data)
+        for item in (data.get("images") or data.get("output") or []):
+            if isinstance(item, dict):
+                cands.append(item)
+            elif isinstance(item, str):
+                cands.append({"url": item})
+    for c in cands:
+        b64 = c.get("b64_json") or c.get("base64") or c.get("image_base64")
+        if b64:
+            try:
+                return base64.b64decode(b64)
+            except Exception:
+                pass
+        url = c.get("url") or c.get("image_url")
+        if isinstance(url, dict):
+            url = url.get("url")
+        if url and str(url).startswith("data:image"):
+            try:
+                return base64.b64decode(str(url).split(",", 1)[1])
+            except Exception:
+                pass
+        if url and str(url).startswith(("http://", "https://")):
+            try:
+                r = SESSION.get(url, timeout=60)
+                if r.status_code == 200 and len(r.content) > 1000:
+                    return r.content
+            except Exception:
+                pass
+    return None
+
+def _image_call(api, prompt, raw_image):
+    """One image attempt -> (bytes|None, status, detail).
+    Edit: multipart /images/edits first (OpenAI shape); on shape errors
+    (400/404/405/422/501) retry JSON /images/generations with the photo
+    as data-URL (SenseNova-style reference image). Create: generations."""
+    import io, base64
+    base = api["base_url"].rstrip("/")
+    hdr = {"Authorization": f"Bearer {api['api_key']}"}
+    variants = []
+    if raw_image:
+        data_img, mime = _shrink_image(raw_image, 1536)
+        data_url = f"data:{mime};base64,{base64.b64encode(data_img).decode()}"
+        variants.append(("edits-multipart", lambda: SESSION.post(
+            base + "/images/edits", headers=hdr, timeout=180,
+            files={"image": ("photo.jpg", io.BytesIO(data_img), mime)},
+            data={"model": api["model"], "prompt": prompt, "n": "1"})))
+        variants.append(("generations-json-ref", lambda: SESSION.post(
+            base + "/images/generations", headers=hdr, timeout=180,
+            json={"model": api["model"], "prompt": prompt, "n": 1,
+                  "image": data_url, "image_url": data_url})))
+    else:
+        variants.append(("generations", lambda: SESSION.post(
+            base + "/images/generations", headers=hdr, timeout=180,
+            json={"model": api["model"], "prompt": prompt, "n": 1})))
+    status, detail = 0, "no variant tried"
+    for name, call in variants:
+        try:
+            r = call()
+            status = r.status_code
+            try:
+                data = r.json()
+            except Exception:
+                data = {}
+            img = _extract_image_bytes(data) if status == 200 else None
+            if img:
+                return img, status, ""
+            err = data.get("error") if isinstance(data, dict) else None
+            detail = (err.get("message") if isinstance(err, dict) else err) \
+                or (r.text or "")[:160] or "empty image reply"
+            detail = f"{name}: HTTP {status} {detail}"[:220]
+            if status not in (400, 404, 405, 422, 501):
+                break  # auth/rate/server: variant retry won't help
+        except Exception as e:
+            status, detail = 0, f"{name}: {scrub(e)}"[:220]
+            break
+    return None, status, detail
+
+def generate_image_reply(chat_id, user_id, hist_key, prompt, raw_image=None):
+    """🎨 Create (prompt) or edit (photo+prompt) via image-purpose models.
+    Waiting message while generating; friendly error; owner alert only
+    when every image model failed (deferred-failure logic)."""
+    prompt = (prompt or "").strip()
+    if not prompt:
+        send(chat_id, "🎨 Tell me what to create/edit — send a prompt, "
+                      "or a photo with a caption like: edit: make it night")
+        return False
+    attempts, seen = [], set()
+    for a in ordered_apis("image", user_id):
+        k = (a["base_url"], a["model"], a.get("name"))
+        if k not in seen:
+            seen.add(k); attempts.append(a)
+    if not attempts:
+        send(chat_id, "🎨 No image model is available right now. "
+                      "Pick a 💬 chat model in Settings → 🤖 Model.")
+        return False
+    tg("sendChatAction", chat_id=chat_id, action="upload_photo")
+    m = send(chat_id, "🎨 Editing your image… please wait ⏳" if raw_image
+             else "🎨 Creating your image… please wait ⏳")
+    wait_mid = (m or {}).get("result", {}).get("message_id")
+    last_err = ""
+    for api in attempts[:8]:
+        t0 = time.time()
+        img, status, detail = _image_call(api, prompt, raw_image)
+        record_result(api, bool(img), status, (time.time() - t0) * 1000,
+                      user_id=user_id, kind="image",
+                      detail="" if img else detail)
+        if img:
+            import io
+            r = SESSION.post(f"{TG}/sendPhoto",
+                data={"chat_id": chat_id,
+                      "caption": f"🎨 {prompt}"[:1000]},
+                files={"photo": ("image.jpg", io.BytesIO(img), "image/jpeg")},
+                timeout=120)
+            if wait_mid:
+                tg("deleteMessage", chat_id=chat_id, message_id=wait_mid)
+            if r.status_code == 200:
+                try:
+                    history.insert_many([
+                        {"user_id": hist_key, "role": "user",
+                         "content": f"[image {'edit' if raw_image else 'create'}] {prompt}",
+                         "ts": time.time()},
+                        {"user_id": hist_key, "role": "assistant",
+                         "content": "[generated image]", "ts": time.time()}])
+                except Exception:
+                    pass
+                return True
+            last_err = f"Telegram sendPhoto HTTP {r.status_code}"
+            owner_alert("Image send", last_err)
+            send(chat_id, "⚠️ Image was created but could not be sent — "
+                          "please try again.")
+            return False
+        last_err = detail
+    if wait_mid:
+        tg("deleteMessage", chat_id=chat_id, message_id=wait_mid)
+    _flush_provider_failures(attempts[0].get("_req_id"))
+    owner_alert("Image generation - all models failed", last_err,
+                throttle_key="image|alldown")
+    if user_id == ADMIN_ID:
+        send(chat_id, f"⚠️ Image failed: {scrub(last_err)}")
+    else:
+        send(chat_id, "⚠️ Sorry, image models are busy right now — "
+                      "there's a lot of rush. Please try again in a minute.")
+    return False
+
 def _ffmpeg_exe():
     import shutil
     exe = shutil.which("ffmpeg")
@@ -2447,6 +2792,10 @@ def _handle_album(chat_id, user_id, msgs):
             print("album part skip:", scrub(e))
     if not images:
         return send(chat_id, "⚠️ Couldn't read this album.")
+    edit_prompt = parse_edit_caption(caption)
+    if edit_prompt and image_model_available(user_id):
+        return generate_image_reply(chat_id, user_id, hist_key, edit_prompt,
+                                    raw_image=images[0])
     if not _vision_reply(chat_id, user_id, hist_key, caption, images, "album"):
         send(chat_id, tr(user_id, "photo_fail"))
 
@@ -2522,14 +2871,26 @@ def handle(msg):
                 send(chat_id, f"❌ Could not read the file: {str(e)[:200]}")
             return
     if msg.get("photo") and user_id:
-        caption = (msg.get("caption")
-                   or "What is in this photo? Describe it in detail.").strip()
+        raw_caption = (msg.get("caption") or "").strip()
+        caption = raw_caption or "What is in this photo? Describe it in detail."
+        edit_prompt = parse_edit_caption(raw_caption)
+        pref = user_pref_entry(user_id)
+        img_mode = bool(edit_prompt) or (pref and pref["purpose"] == "image")
+        if img_mode and not (edit_prompt or raw_caption):
+            return send(chat_id, "🎨 Image model selected — send the photo "
+                                 "with a caption saying what to edit, "
+                                 "e.g. edit: make it night")
+        if img_mode and not image_model_available(user_id):
+            img_mode = False  # no image model: fall back to vision answer
         if _media_gate(chat_id, user_id):
             return
         tg("sendChatAction", chat_id=chat_id, action="typing")
         try:
             img = _tg_download(msg["photo"][-1]["file_id"], timeout=30)
-            if not _vision_reply(chat_id, user_id, hist_key, caption,
+            if img_mode:
+                generate_image_reply(chat_id, user_id, hist_key,
+                                     edit_prompt or raw_caption, raw_image=img)
+            elif not _vision_reply(chat_id, user_id, hist_key, caption,
                                  [img], "photo"):
                 send(chat_id, tr(user_id, "photo_fail"))
         except Exception as e:
@@ -2568,13 +2929,21 @@ def handle(msg):
         caption = (msg.get("caption") or "").strip()
         if mime.startswith("image/") or fname.endswith(
                 (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp")):
+            edit_prompt = parse_edit_caption(caption)
+            pref = user_pref_entry(user_id)
+            img_mode = (bool(edit_prompt)
+                        or (pref and pref["purpose"] == "image" and caption)) \
+                and image_model_available(user_id)
             if _media_gate(chat_id, user_id):
                 return
             tg("sendChatAction", chat_id=chat_id, action="typing")
             try:
                 img = _tg_download(doc["file_id"], timeout=60)
                 q = caption or "What is in this image? Describe it in detail."
-                if not _vision_reply(chat_id, user_id, hist_key, q,
+                if img_mode:
+                    generate_image_reply(chat_id, user_id, hist_key,
+                                         edit_prompt or caption, raw_image=img)
+                elif not _vision_reply(chat_id, user_id, hist_key, q,
                                      [img], "photo"):
                     send(chat_id, tr(user_id, "photo_fail"))
             except Exception as e:
@@ -2660,7 +3029,9 @@ def handle(msg):
             transcript = None
             audio_attempts = ordered_apis("audio", user_id)
             for api in audio_attempts:
-                if "audio" not in api_caps(api):
+                if not purpose_allows(api.get("purpose")
+                                      or detect_purpose(api["model"]),
+                                      api_caps(api), "audio"):
                     continue
                 t0 = time.time()
                 try:
@@ -2776,6 +3147,9 @@ def handle(msg):
     tg("setMessageReaction", chat_id=chat_id, message_id=msg["message_id"],
        reaction=[{"type": "emoji", "emoji": "👀"}])
     tg("sendChatAction", chat_id=chat_id, action="typing")
+    pref = user_pref_entry(user_id)
+    if pref and pref["purpose"] == "image":
+        return generate_image_reply(chat_id, user_id, hist_key, text)
     if not ai_stream(chat_id, user_id, text, hist_key=hist_key):
         deliver_reply(chat_id, text, ai_reply(user_id, text, hist_key=hist_key))
 
@@ -3060,7 +3434,17 @@ def handle_callback(cb):
             return edit_or_send(chat_id, "✍️ Type the model name:", message_id=mid)
         return
     if data == "model" or data.startswith("model:"):
-        tg("answerCallbackQuery", callback_query_id=cb["id"])
+        _toast = None
+        _arg = data.split(":", 2)[2] if data.count(":") >= 2 else ""
+        if _arg.isdigit():
+            _entries = visible_model_entries()
+            if int(_arg) < len(_entries):
+                _e = _entries[int(_arg)]
+                _toast = (f"{PURPOSE_ICON[_e['purpose']]} {_e['display']} selected"
+                          + (" — send a prompt to create, photo+caption to edit"
+                             if _e["purpose"] == "image" else ""))[:190]
+        tg("answerCallbackQuery", callback_query_id=cb["id"],
+           **({"text": _toast} if _toast else {}))
         if data == "model":
             return send_model_switcher(chat_id, user_id, message_id=mid)
         arg = data.split(":", 2)[2] if data.count(":") >= 2 else ""
@@ -3222,6 +3606,40 @@ def handle_callback(cb):
             st = get_state(user_id)
             send_visible_models_screen(chat_id, user_id, st.get("vm_prov", ""),
                 page=int(arg) if arg.lstrip("-").isdigit() else 0, message_id=mid)
+        elif action == "mpurp":
+            send_purpose_screen(chat_id, user_id,
+                                int(arg) if arg.isdigit() else -1,
+                                message_id=mid)
+        elif action in ("mpset", "mpdef"):
+            st = get_state(user_id)
+            models = st.get("vm_models") or []
+            base = st.get("vm_base")
+            idx_s, _, purpose = arg.partition(":")
+            idx = int(idx_s) if idx_s.isdigit() else -1
+            if not (0 <= idx < len(models)) or not base:
+                edit_or_send(chat_id, "❌ Session expired. Open the provider again.",
+                             message_id=mid)
+            else:
+                model = models[idx]
+                entries = visible_models()
+                entry = next((e for e in entries if e["base"] == base
+                              and e["model"] == model), None)
+                if entry and action == "mpset" and purpose in PURPOSES:
+                    entry["purpose"] = purpose
+                    save_visible_models(entries)
+                    if purpose != "image" and \
+                            (cfg("default_image_model") or "") == f"{base}|{model}":
+                        set_cfg("default_image_model", None)
+                        set_cfg("default_image", None)
+                elif entry and action == "mpdef":
+                    entry["purpose"] = "image"
+                    save_visible_models(entries)
+                    set_cfg("default_image_model", f"{base}|{model}")
+                    doc = apis.find_one({"base_url": base, "enabled": True}) \
+                        or apis.find_one({"base_url": base})
+                    if doc:
+                        set_cfg("default_image", doc["name"])
+                send_purpose_screen(chat_id, user_id, idx, message_id=mid)
         elif action == "vmadd":
             st = get_state(user_id)
             set_state(user_id, step="model_addmanual")
@@ -3362,6 +3780,9 @@ def handle_callback(cb):
                 for c in CAPS:
                     if cfg(f"default_{c}") in names:
                         set_cfg(f"default_{c}", None)
+                if (cfg("default_image_model") or "").startswith(
+                        g[0]["base_url"] + "|"):
+                    set_cfg("default_image_model", None)
                 remaining = apis.count_documents({"base_url": g[0]["base_url"]})
                 entries = [e for e in visible_models()
                            if not (e["base"] == g[0]["base_url"] and
@@ -4183,7 +4604,7 @@ def health_server():
     from http.server import BaseHTTPRequestHandler, HTTPServer
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
-            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-emptyfix")
+            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-purpose")
         def log_message(self, *a): pass
     HTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), H).serve_forever()
 
