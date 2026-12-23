@@ -148,8 +148,8 @@ def ai_stream(chat_id, user_id, text):
                     users.update_one({"user_id": user_id},
                         {"$set": {"last_prompt": text[:1000]}}, upsert=True)
                     markup = {"inline_keyboard": [[
-                        {"text": "🔄 Regenerate", "callback_data": "regen"},
-                        {"text": "📋 Copy", "copy_text": {"text": reply[:256]}}]]}
+                        {"text": "🔄 Regenerate", "callback_data": "regen", "style": "primary"},
+                        {"text": "📋 Copy", "copy_text": {"text": reply[:256]}, "style": "success"}]]}
                     send(chat_id, reply, reply_markup=markup)
                     return True
         except Exception as e:
@@ -242,15 +242,15 @@ def clear_state(user_id):
 
 def admin_panel_markup():
     return {"inline_keyboard": [
-        [{"text": "➕ Add API Provider", "callback_data": "adm:add"}],
-        [{"text": "📋 My APIs", "callback_data": "adm:list"},
-         {"text": "📊 Stats", "callback_data": "adm:stats"}],
-        [{"text": "📝 System Prompt", "callback_data": "adm:sysprompt"}],
-        [{"text": "🧹 Clear All Chats", "callback_data": "adm:clearall"}],
-        [{"text": "👥 Users", "callback_data": "adm:users"},
-         {"text": "🔧 Maintenance", "callback_data": "adm:maint"}],
-        [{"text": "🎁 Free Limit", "callback_data": "adm:freelimit"},
-         {"text": "📢 Channel", "callback_data": "adm:channel"}],
+        [{"text": "➕ Add API Provider", "callback_data": "adm:add", "style": "success"}],
+        [{"text": "📋 My APIs", "callback_data": "adm:list", "style": "primary"},
+         {"text": "📊 Stats", "callback_data": "adm:stats", "style": "primary"}],
+        [{"text": "📝 System Prompt", "callback_data": "adm:sysprompt", "style": "primary"}],
+        [{"text": "🧹 Clear All Chats", "callback_data": "adm:clearall", "style": "danger"}],
+        [{"text": "👥 Users", "callback_data": "adm:users", "style": "primary"},
+         {"text": "🔧 Maintenance", "callback_data": "adm:maint", "style": "danger"}],
+        [{"text": "🎁 Free Limit", "callback_data": "adm:freelimit", "style": "success"},
+         {"text": "📢 Channel", "callback_data": "adm:channel", "style": "primary"}],
     ]}
 
 def send_admin_panel(chat_id, message_id=None):
@@ -268,7 +268,7 @@ def send_api_list(chat_id, message_id=None):
         icon = "🟢" if a["enabled"] else "🔴"
         rows.append([{"text": f"{a['priority']}. {icon} {a['name']} — {a['model']}"[:60],
                       "callback_data": f"adm:api:{a['name']}"}])
-    rows.append([{"text": "➕ Add API Provider", "callback_data": "adm:add"}])
+    rows.append([{"text": "➕ Add API Provider", "callback_data": "adm:add", "style": "success"}])
     rows.append([{"text": "⬅️ Owner Panel", "callback_data": "adm:panel"}])
     edit_or_send(chat_id, "📋 My APIs (tap one to manage)" if len(rows) > 2 else "📋 No APIs yet.",
          reply_markup={"inline_keyboard": rows}, message_id=message_id)
@@ -591,8 +591,8 @@ def handle_my_chat_member(upd):
 
 def send_help(chat_id, user_id, message_id=None):
     text = tr(user_id, "help", limit=free_limit(), channel=channel_name())
-    rows = [[{"text": "💬 Start Chatting", "callback_data": "chat"},
-             {"text": "⚙️ Settings", "callback_data": "settings"}]]
+    rows = [[{"text": "💬 Start Chatting", "callback_data": "chat", "style": "success"},
+             {"text": "⚙️ Settings", "callback_data": "settings", "style": "primary"}]]
     if user_id == ADMIN_ID:
         rows.append([{"text": "👑 Admin Panel", "callback_data": "adm:panel", "style": "success"}])
     edit_or_send(chat_id, text, reply_markup={"inline_keyboard": rows}, message_id=message_id)
@@ -693,11 +693,12 @@ def handle(msg):
                   "username": user.get("username", "")}}, upsert=True)
     if text.startswith("/start"):
         name = user.get("first_name", "friend")
-        rows = [[{"text": "💬 Start Chatting", "callback_data": "chat"},
-                 {"text": "❓ Help", "callback_data": "help"}],
-                [{"text": "⚙️ Settings", "callback_data": "settings"},
-                 {"text": "👤 My Profile", "callback_data": "me"}],
-                [{"text": "📢 Join Channel", "url": "https://t.me/" + channel_name().lstrip("@"), "style": "primary"}]]
+        rows = [[{"text": "💬 Start Chatting", "callback_data": "chat", "style": "success"},
+                 {"text": "❓ Help", "callback_data": "help", "style": "primary"}],
+                [{"text": "⚙️ Settings", "callback_data": "settings", "style": "primary"},
+                 {"text": "👤 My Profile", "callback_data": "me", "style": "primary"}]]
+        if user_id != ADMIN_ID and not is_member(user_id):
+            rows.append([{"text": "📢 Join Channel", "url": "https://t.me/" + channel_name().lstrip("@"), "style": "primary"}])
         if user_id == ADMIN_ID:
             rows.append([{"text": "👑 Admin Panel", "callback_data": "adm:panel", "style": "success"}])
         send(chat_id, "🤖", reply_markup={"remove_keyboard": True})
@@ -789,8 +790,8 @@ def handle_callback(cb):
             f"• 🌐 Language: {LANGUAGES.get(user_lang(user_id),('English',))[0]}\n"
             f"• {member}\n"
             f"• 💬 Saved messages: {history.count_documents({'user_id': user_id})}",
-            reply_markup={"inline_keyboard":[[{"text":"⚙️ Settings","callback_data":"settings"},
-                                              {"text":"❓ Help","callback_data":"help"}]]},
+            reply_markup={"inline_keyboard":[[{"text":"⚙️ Settings","callback_data":"settings","style":"primary"},
+                                              {"text":"❓ Help","callback_data":"help","style":"primary"}]]},
             message_id=mid)
     if data == "settings":
         tg("answerCallbackQuery", callback_query_id=cb["id"])
