@@ -76,7 +76,7 @@ def send(chat_id, text, reply_markup=None):
                 files={"document": (f"code-{i+1}.{ext.get(lang.lower(),'txt')}",
                                     io.BytesIO(code.strip().encode()), "text/plain")},
                 timeout=30)
-        text = intro or "📄 Code file me bhej diya hai 👆"
+        text = intro or "📄 Code file sent above 👆"
     last = None
     for i in range(0, len(text), 4000):
         chunk = text[i:i+4000]
@@ -194,6 +194,8 @@ def send_myai_detail(chat_id, user_id, name, message_id=None):
             [{"text": "⬅️ My AI", "callback_data": "myai"}]]},
         message_id=message_id)
 
+STOPPED = set()
+
 def ai_stream(chat_id, user_id, text):
     """Stream reply via sendMessageDraft (Bot API 9.5), fallback to normal send."""
     hist = list(history.find({"user_id": user_id}).sort("ts", 1))
@@ -201,6 +203,8 @@ def ai_stream(chat_id, user_id, text):
     msgs += [{"role": h["role"], "content": h["content"]} for h in hist]
     msgs.append({"role": "user", "content": text})
     draft_id = int(time.time() * 1000) % 2000000000
+    STOPPED.discard(draft_id)
+    tg("sendMessageDraft", chat_id=chat_id, draft_id=draft_id, text="", can_stop=True)
     for api in ordered_apis("text", user_id):
         try:
             with requests.post(api["base_url"].rstrip("/") + "/chat/completions",
@@ -211,6 +215,8 @@ def ai_stream(chat_id, user_id, text):
                     continue
                 full, last_push = "", 0
                 for line in r.iter_lines():
+                    if draft_id in STOPPED:
+                        break
                     if not line or not line.startswith(b"data:"):
                         continue
                     payload = line[5:].strip()
@@ -236,7 +242,7 @@ def ai_stream(chat_id, user_id, text):
                                 shown = "… (continued)\n\n" + shown[-2150:]
                             parts.append(md_to_html(shown))
                         tg("sendMessageDraft", chat_id=chat_id, draft_id=draft_id,
-                           text="\n\n".join(parts) or "🤔 Thinking…", parse_mode="HTML")
+                           text="\n\n".join(parts) or "🤔 Thinking…", parse_mode="HTML", can_stop=True)
                         last_push = time.time()
                 if full.strip():
                     reply = clean_reply(full)
@@ -718,18 +724,24 @@ FREE_PROMPTS = 5
 def free_limit(): return int(cfg("free_limit", FREE_PROMPTS))
 def channel_name(): return cfg("channel", CHANNEL)
 
+_member_cache = {}
 def is_member(user_id):
+    hit = _member_cache.get(user_id)
+    if hit and time.time() - hit[1] < 300:
+        return hit[0]
     try:
         r = tg("getChatMember", chat_id=channel_name(), user_id=user_id)
-        return r.get("result", {}).get("status") in ("member", "administrator", "creator")
+        ok = r.get("result", {}).get("status") in ("member", "administrator", "creator")
+        _member_cache[user_id] = (ok, time.time())
+        return ok
     except Exception:
         return False
 
 
 STRINGS = {
  "en": {
-  "welcome": "👋 **Welcome, {name}!**\n\n🤖 **Uncensored AI** — your personal AI assistant, right here on Telegram.\n\n✨ **What I can do:**\n• 💬 Answer any question — English, Hindi or Hinglish\n• 🧠 Remember our conversation\n• 📷 Send a photo, I'll look and tell you\n• 📄 Send a file (.txt), I'll summarize it\n• ⚡ Streaming replies — watch the answer type out\n\n👇 Just type your question and send it!",
-  "help": "❓ **Help — Uncensored AI**\n\n💬 **Chat:** Just type a message, AI will reply.\n📷 **Photo:** Send a photo, write your question in the caption.\n📄 **File:** Send a .txt/.md file to get a summary.\n🔍 **Inline:** Type `@aihackurbot question` in any chat.\n\n⌨️ **Commands:**\n/start — Welcome menu\n/settings — Reply language (English/Hindi/Hinglish/Auto)\n/me — Your profile and free limit\n/export — Download chat history\n/reset — Clear chat history\n/help — This help",
+  "welcome": "👋 **Welcome, {name}**\n\n🤖 **Uncensored AI**\nYour personal AI assistant on Telegram.\n\n💬 Chat  •  📷 Photos  •  📄 Files  •  🎙 Voice\n\nType your question below 👇",
+  "help": "❓ **Help**\n\n💬 **Chat** — type any question\n📷 **Photo** — send a photo with your question\n📄 **File** — send .txt/.md for a summary\n🎙 **Voice** — send a voice message\n🔍 **Inline** — `@aihackurbot question` in any chat\n🔌 **My AI** — Settings → add your own API\n\n⌨️ /start  /settings  /me  /export  /reset\n🎨 /imagine prompt   🔊 /speak text",
   "join": "🔒 Your free limit is over ({limit} prompts).\n\nTo continue the conversation, join our channel:\n📢 {channel}\n\nAfter joining, tap the ✅ I Joined button.",
   "joined_ok": "✅ Welcome! You can chat unlimited now. Send your message 👇",
   "chat_start": "💬 **Let's get started!**\n\nType your question and send it — I'll reply right away. 👇",
@@ -808,13 +820,13 @@ def handle(msg):
                     raise ValueError("empty file")
                 set_system_prompt(content)
                 clear_state(user_id)
-                send(chat_id, f"✅ System prompt .txt file se updated ({len(content)} chars).")
+                send(chat_id, f"✅ System prompt updated from .txt file ({len(content)} chars).")
                 send_sysprompt(chat_id)
             except Exception as e:
                 send(chat_id, f"❌ Could not read the file: {str(e)[:200]}")
             return
     if msg.get("photo") and user_id:
-        caption = (msg.get("caption") or "Is photo me kya hai? Detail me batao.").strip()
+        caption = (msg.get("caption") or "What is in this photo? Describe it in detail.").strip()
         if user_id != ADMIN_ID:
             u = users.find_one({"user_id": user_id}) or {}
             if u.get("banned"):
@@ -862,7 +874,7 @@ def handle(msg):
         try:
             f = tg("getFile", file_id=doc["file_id"])["result"]
             content = requests.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{f['file_path']}", timeout=30).text[:12000]
-            q = (msg.get("caption") or "Is file ka summary do aur main points batao.").strip()
+            q = (msg.get("caption") or "Summarize this file and give the main points.").strip()
             send(chat_id, ai_reply(user_id, f"{q}\n\n--- FILE ---\n{content}"))
         except Exception as e:
             send(chat_id, f"⚠️ File error: {str(e)[:150]}")
@@ -917,7 +929,6 @@ def handle(msg):
             rows.append([{"text": "📢 Join Channel", "url": "https://t.me/" + channel_name().lstrip("@"), "style": "primary"}])
         if user_id == ADMIN_ID:
             rows.append([{"text": "👑 Admin Panel", "callback_data": "adm:panel", "style": "success"}])
-        send(chat_id, "🤖", reply_markup={"remove_keyboard": True})
         return send_rich(chat_id, tr(user_id, "welcome", name=name, limit=free_limit()),
                     reply_markup={"inline_keyboard": rows})
     if text.startswith("/imagine"):
@@ -975,7 +986,7 @@ def handle(msg):
         return send_settings(chat_id, user_id)
     if text.startswith("/me"):
         u = users.find_one({"user_id": user_id}) or {}
-        member = "✅ Channel member (unlimited)" if user_id == ADMIN_ID or is_member(user_id) else f"🎁 Free prompts used: {u.get('prompt_count',0)}/{free_limit()}"
+        member = "✅ Channel member" if user_id == ADMIN_ID or is_member(user_id) else "👤 Standard user"
         return send(chat_id, f"👤 {u.get('name','')}\nID: {user_id}\n🌐 Language: {LANGUAGES.get(user_lang(user_id),('English',))[0]}\n{member}\n💬 Saved messages: {history.count_documents({'user_id': user_id})}")
     if text.startswith("/export"):
         hist = list(history.find({"user_id": user_id}).sort("ts", 1))
@@ -984,7 +995,7 @@ def handle(msg):
         data = "\n\n".join(f"{'You' if h['role']=='user' else 'AI'}: {h['content']}" for h in hist)
         import io
         requests.post(f"{TG}/sendDocument", data={"chat_id": chat_id, "caption": "📄 Your chat history"},
-            files={"document": ("chat-history.txt", io.BytesIO(data.encode()), "text/plain")}, timeout=30)
+            files={"document": ("chat-history.md", io.BytesIO(data.encode()), "text/markdown")}, timeout=30)
         return
     if text.startswith("/reset"):
         history.delete_many({"user_id": user_id})
@@ -1410,7 +1421,7 @@ def main():
         try:
             r = requests.get(f"{TG}/getUpdates",
                              params={"timeout": 50, "offset": offset,
-                                     "allowed_updates": '["message","callback_query","my_chat_member","inline_query","guest_message"]'},
+                                     "allowed_updates": '["message","callback_query","my_chat_member","inline_query","guest_message","stopped_message_generation"]'},
                              timeout=60).json()
             for upd in r.get("result", []):
                 offset = upd["update_id"] + 1
@@ -1422,6 +1433,8 @@ def main():
                     threading.Thread(target=handle_inline, args=(upd["inline_query"],), daemon=True).start()
                 elif "my_chat_member" in upd:
                     threading.Thread(target=handle_my_chat_member, args=(upd["my_chat_member"],), daemon=True).start()
+                elif "stopped_message_generation" in upd:
+                    STOPPED.add(upd["stopped_message_generation"].get("draft_id"))
                 elif "callback_query" in upd:
                     threading.Thread(target=handle_callback, args=(upd["callback_query"],), daemon=True).start()
         except Exception as e:
