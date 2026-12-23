@@ -222,11 +222,17 @@ def ai_stream(chat_id, user_id, text):
                         continue
                     full += delta
                     if time.time() - last_push > 0.35 and full.strip():
-                        shown = clean_reply(full)
-                        if len(shown) > 3900:
-                            shown = "… (continued)\n\n" + shown[-3850:]
+                        think, shown = split_thinking(full)
+                        parts = []
+                        if think:
+                            parts.append("<blockquote expandable>🤔 <i>"
+                                         + html.escape(think[-1500:]) + "</i></blockquote>")
+                        if shown:
+                            if len(shown) > 2200:
+                                shown = "… (continued)\n\n" + shown[-2150:]
+                            parts.append(md_to_html(shown))
                         tg("sendMessageDraft", chat_id=chat_id, draft_id=draft_id,
-                           text=md_to_html(shown or "🤔 Thinking…"), parse_mode="HTML")
+                           text="\n\n".join(parts) or "🤔 Thinking…", parse_mode="HTML")
                         last_push = time.time()
                 if full.strip():
                     reply = clean_reply(full)
@@ -316,6 +322,26 @@ def ordered_apis(cap="text", user_id=None):
     pool = capable or all_apis
     pool.sort(key=lambda a: (0 if a["name"] == default else 1, a["priority"]))
     return pool
+
+def split_thinking(text):
+    """Return (thinking, main). Thinking shown live in quote, never stored."""
+    t = text or ""
+    think = ""
+    for tag in ("think", "thinking", "reasoning"):
+        m = re.search(rf"<{tag}>(.*?)(?:</{tag}>|$)", t, flags=re.S | re.I)
+        if m:
+            think = m.group(1).strip()
+            t = re.sub(rf"<{tag}>.*?(?:</{tag}>|$)", "", t, flags=re.S | re.I)
+            break
+    if not think and t.lstrip().lower().startswith(("thinking:", "reasoning:")):
+        parts = re.split(r"\n\n", t, maxsplit=1)
+        if len(parts) == 2:
+            think = re.sub(r"^\s*(Thinking|Reasoning):\s*", "", parts[0], flags=re.I).strip()
+            t = parts[1]
+        else:
+            think = re.sub(r"^\s*(Thinking|Reasoning):\s*", "", t, flags=re.I).strip()
+            t = ""
+    return think, t.strip()
 
 def clean_reply(text):
     """Strip thinking/reasoning blocks from model output."""
