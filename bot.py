@@ -501,6 +501,214 @@ _req_counter = 0
 _prov_fail = {}  # (req_id, base, kind) -> failure tracking for alerts
 _prov_fail_lock = threading.Lock()
 
+# ---------- Anti-spam / mass-message protection ----------
+# Per-user sliding windows across ALL message types. Progressive cooldowns:
+# 1st trigger 30s, repeat within 1h -> 5min, 3rd -> 30min + owner alert.
+# Owner exempt; BYOK users get x2 thresholds. /stop always allowed.
+_spam_lock = threading.Lock()
+_spam = {}       # user_id -> {times, cb_times, strikes, cooldown_until}
+_GEN_ACTIVE = {} # user_id -> set of generation slot tokens (max 2 concurrent)
+_SPAM_MSG_10S, _SPAM_MSG_60S, _SPAM_CB_10S = 8, 20, 10
+_SPAM_COOLDOWNS = (30, 300, 1800)
+
+def antispam_on():
+    try:
+        return bool(cfg("antispam", True))
+    except Exception:
+        return True
+
+def _spam_entry(user_id):
+    e = _spam.get(user_id)
+    if e is None:
+        e = _spam[user_id] = {"times": [], "cb_times": [], "strikes": [],
+                              "cooldown_until": 0}
+        if len(_spam) > 5000:  # prune idle users, avoid memory leak
+            now = time.time()
+            for uid in [u for u, x in _spam.items()
+                        if x["cooldown_until"] <= now
+                        and not x["times"] and not x["cb_times"]
+                        and (not x["strikes"] or x["strikes"][-1] < now - 3600)]:
+                _spam.pop(uid, None)
+    return e
+
+def spam_check(user_id, kind="msg", now=None):
+    """Returns (allowed, wait_seconds, level). level 0 = already in cooldown
+    (stay silent), >=1 = just triggered (send one warning), None = allowed."""
+    if not user_id or user_id == ADMIN_ID or not antispam_on():
+        return True, 0, None
+    now = time.time() if now is None else now
+    mult = 2 if has_own_api(user_id) else 1
+    with _spam_lock:
+        e = _spam_entry(user_id)
+        if e["cooldown_until"] > now:
+            return False, int(e["cooldown_until"] - now) + 1, 0
+        if kind == "cb":
+            e["cb_times"] = [t for t in e["cb_times"] if now - t < 10]
+            e["cb_times"].append(now)
+            if len(e["cb_times"]) > _SPAM_CB_10S * mult:
+                return False, 0, 0  # silent drop, no escalation for taps
+            return True, 0, None
+        e["times"] = [t for t in e["times"] if now - t < 60]
+        e["times"].append(now)
+        in10 = sum(1 for t in e["times"] if now - t < 10)
+        if in10 > _SPAM_MSG_10S * mult or len(e["times"]) > _SPAM_MSG_60S * mult:
+            e["strikes"] = [t for t in e["strikes"] if now - t < 3600]
+            e["strikes"].append(now)
+            level = len(e["strikes"])
+            wait = _SPAM_COOLDOWNS[min(level, 3) - 1]
+            e["cooldown_until"] = now + wait
+            e["times"] = []
+            return False, wait, level
+        return True, 0, None
+
+def throttled_count(now=None):
+    now = time.time() if now is None else now
+    with _spam_lock:
+        return sum(1 for e in _spam.values() if e["cooldown_until"] > now)
+
+def _fmt_wait(sec):
+    return f"{sec}s" if sec < 120 else f"{round(sec / 60)} min"
+
+def _spam_warn(chat_id, user_id, wait, level):
+    if level and level >= 3:
+        owner_alert("Anti-spam", f"User {user_id} hit spam limit 3 times "
+                    f"in 1h — cooldown {_fmt_wait(wait)}",
+                    throttle_key=f"spam|{user_id}")
+    if chat_id:
+        send(chat_id, f"⚠️ Slow down, you're sending too fast. "
+                      f"Wait {_fmt_wait(wait)} and try again.")
+
+def _gen_acquire(user_id):
+    """Max 2 concurrent generations per user. Returns token or None."""
+    if not user_id or user_id == ADMIN_ID or not antispam_on():
+        return "exempt"
+    with _spam_lock:
+        slots = _GEN_ACTIVE.setdefault(user_id, set())
+        if len(slots) >= 2:
+            return None
+        token = object()
+        slots.add(token)
+        return token
+
+def _gen_release(user_id, token):
+    if token in (None, "exempt"):
+        return
+    with _spam_lock:
+        slots = _GEN_ACTIVE.get(user_id)
+        if slots:
+            slots.discard(token)
+            if not slots:
+                _GEN_ACTIVE.pop(user_id, None)
+
+_GEN_CMDS = ("/imagine", "/speak")
+def _is_generation_msg(msg, text):
+    if msg.get("photo") or msg.get("document") or msg.get("voice") or msg.get("audio"):
+        return True
+    if not text:
+        return False
+    if text.startswith("/"):
+        return text.split()[0].lower().split("@")[0] in _GEN_CMDS
+    return True
+
+def message_entry(msg):
+    """Anti-spam gate + generation slot around handle(). Throttled messages
+    never reach handle(): no free-prompt count, no AI call, no history."""
+    user_id = (msg.get("from") or {}).get("id")
+    chat_id = (msg.get("chat") or {}).get("id")
+    text = (msg.get("text") or "").strip()
+    if msg.get("chat", {}).get("type") in ("group", "supergroup", "channel"):
+        # don't count group chatter the bot would ignore anyway
+        text0 = (msg.get("text") or msg.get("caption") or "")
+        replied = (msg.get("reply_to_message") or {}).get("from", {})
+        if "@aihackurbot" not in text0.lower() and not replied.get("is_bot"):
+            return handle(msg)
+    if text.split()[:1] and text.split()[0].lower().split("@")[0] == "/stop":
+        return handle(msg)  # /stop always allowed, even in cooldown
+    allowed, wait, level = spam_check(user_id, "msg")
+    if not allowed:
+        if level:  # warn once at trigger; silent during cooldown
+            _spam_warn(chat_id, user_id, wait, level)
+        return
+    token = None
+    if _is_generation_msg(msg, text):
+        token = _gen_acquire(user_id)
+        if token is None:
+            return send(chat_id, "⏳ Wait for the current reply to finish, or send /stop.")
+    try:
+        handle(msg)
+    finally:
+        _gen_release(user_id, token)
+
+def callback_entry(cb):
+    uid = (cb.get("from") or {}).get("id")
+    data = cb.get("data", "")
+    chat_id = ((cb.get("message") or {}).get("chat") or {}).get("id")
+    if data in ("regen", "imgregen"):  # generation callbacks: message limits
+        allowed, wait, level = spam_check(uid, "msg")
+        if not allowed:
+            tg("answerCallbackQuery", callback_query_id=cb["id"])
+            if level:
+                _spam_warn(chat_id, uid, wait, level)
+            return
+        token = _gen_acquire(uid)
+        if token is None:
+            return tg("answerCallbackQuery", callback_query_id=cb["id"],
+                      text="⏳ Wait for the current reply, or send /stop.", show_alert=True)
+        try:
+            handle_callback(cb)
+        finally:
+            _gen_release(uid, token)
+        return
+    allowed, wait, level = spam_check(uid, "cb")
+    if not allowed:
+        return tg("answerCallbackQuery", callback_query_id=cb["id"])  # silent
+    handle_callback(cb)
+
+def guest_entry(msg):
+    user_id = (msg.get("from") or {}).get("id")
+    allowed, wait, level = spam_check(user_id, "msg")
+    if not allowed:
+        if level:
+            _spam_warn(None, user_id, wait, level)
+            gid = msg.get("guest_query_id")
+            if gid:
+                tg("answerGuestQuery", guest_query_id=gid, result={
+                    "type": "article", "id": "spam", "title": "⚠️ Slow down",
+                    "input_message_content": {"message_text":
+                        f"⚠️ You're sending too fast. Wait {_fmt_wait(wait)}."}})
+        return
+    token = _gen_acquire(user_id)
+    if token is None:
+        return
+    try:
+        handle_guest(msg)
+    finally:
+        _gen_release(user_id, token)
+
+def inline_entry(q):
+    text = (q.get("query") or "").strip()
+    if len(text) < 10 or not text.endswith("?"):
+        return handle_inline(q)  # keystrokes the bot ignores don't count
+    user_id = (q.get("from") or {}).get("id")
+    allowed, wait, level = spam_check(user_id, "msg")
+    if not allowed:
+        if level:
+            _spam_warn(None, user_id, wait, level)
+            tg("answerInlineQuery", inline_query_id=q["id"], cache_time=0, results=[{
+                "type": "article", "id": "spam", "title": "⚠️ Slow down",
+                "description": f"Wait {_fmt_wait(wait)}",
+                "input_message_content": {"message_text":
+                    f"⚠️ You're sending too fast. Wait {_fmt_wait(wait)}."}}])
+        return
+    token = _gen_acquire(user_id)
+    if token is None:
+        return
+    try:
+        handle_inline(q)
+    finally:
+        _gen_release(user_id, token)
+
+
 
 # ---------- Key cooldown + usage logging + stats ----------
 def _api_coll(api):
@@ -662,7 +870,10 @@ def stats_text():
                      f"Messages: {history.count_documents({})}  •  "
                      f"APIs: {apis.count_documents({'enabled': True})}"
                      f"/{apis.count_documents({})} on"
-                     + (f"  •  ❄️ {cooled} cooled" if cooled else ""))
+                     + (f"  •  ❄️ {cooled} cooled" if cooled else "")
+                     + f"\n🛡️ Anti-spam {'ON' if antispam_on() else 'OFF'}"
+                     + (f"  •  {throttled_count()} user(s) throttled now"
+                        if throttled_count() else ""))
         return "\n".join(lines)
     except Exception as e:
         owner_alert("Stats", e)
@@ -1140,6 +1351,9 @@ def admin_panel_markup():
          {"text": "🔧 Maintenance", "callback_data": "adm:maint", "style": "danger"}],
         [{"text": "🎁 Free Limit", "callback_data": "adm:freelimit", "style": "success"},
          {"text": "📢 Channel", "callback_data": "adm:channel", "style": "primary"}],
+        [{"text": "🛡️ Anti-spam " + ("ON" if antispam_on() else "OFF"),
+          "callback_data": "adm:antispam",
+          "style": "success" if antispam_on() else "danger"}],
     ]}
 
 def send_admin_panel(chat_id, message_id=None):
@@ -2141,10 +2355,6 @@ def handle(msg):
             return send(chat_id, tr(user_id, "banned"))
         if cfg("maintenance", False):
             return send(chat_id, tr(user_id, "maintenance"))
-        now = time.time()
-        if now - u.get("last_ts", 0) < 2:
-            return send(chat_id, tr(user_id, "flood"))
-        users.update_one({"user_id": user_id}, {"$set": {"last_ts": now}})
         count = u.get("prompt_count", 0)
         if count >= free_limit() and not unlimited(user_id):
             return send_join(chat_id, user_id)
@@ -2525,6 +2735,14 @@ def handle_callback(cb):
             edit_or_send(chat_id, f"🔧 Maintenance mode: {'ON — replies to users are paused' if not cur else 'OFF — bot is normal'}",
                 reply_markup={"inline_keyboard":[[{"text":"⬅️ Owner Panel","callback_data":"adm:panel"}]]},
                 message_id=mid)
+        elif action == "antispam":
+            cur = antispam_on(); set_cfg("antispam", not cur)
+            if cur:  # turning OFF clears active cooldowns immediately
+                with _spam_lock:
+                    _spam.clear()
+            edit_or_send(chat_id, f"🛡️ Anti-spam: {'OFF — no rate limits' if cur else 'ON — mass-message protection active'}",
+                reply_markup={"inline_keyboard":[[{"text":"⬅️ Owner Panel","callback_data":"adm:panel"}]]},
+                message_id=mid)
         elif action == "freelimit":
             set_state(user_id, step="freelimit")
             edit_or_send(chat_id, f"🎁 Current free limit: {free_limit()} prompts\nSend a new number (0 = join required from the first prompt):",
@@ -2809,7 +3027,7 @@ def health_server():
     from http.server import BaseHTTPRequestHandler, HTTPServer
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
-            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-format-fix")
+            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-antispam")
         def log_message(self, *a): pass
     HTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), H).serve_forever()
 
@@ -2876,17 +3094,17 @@ def main():
             for upd in r.get("result", []):
                 offset = upd["update_id"] + 1
                 if "message" in upd:
-                    threading.Thread(target=safe_run, args=(handle, upd["message"], "Message handler"), daemon=True).start()
+                    threading.Thread(target=safe_run, args=(message_entry, upd["message"], "Message handler"), daemon=True).start()
                 elif "guest_message" in upd:
-                    threading.Thread(target=safe_run, args=(handle_guest, upd["guest_message"], "Guest handler"), daemon=True).start()
+                    threading.Thread(target=safe_run, args=(guest_entry, upd["guest_message"], "Guest handler"), daemon=True).start()
                 elif "inline_query" in upd:
-                    threading.Thread(target=safe_run, args=(handle_inline, upd["inline_query"], "Inline handler"), daemon=True).start()
+                    threading.Thread(target=safe_run, args=(inline_entry, upd["inline_query"], "Inline handler"), daemon=True).start()
                 elif "my_chat_member" in upd:
                     threading.Thread(target=safe_run, args=(handle_my_chat_member, upd["my_chat_member"], "Chat member handler"), daemon=True).start()
                 elif "stopped_message_generation" in upd:
                     STOPPED.add(upd["stopped_message_generation"].get("draft_id"))
                 elif "callback_query" in upd:
-                    threading.Thread(target=safe_run, args=(handle_callback, upd["callback_query"], "Callback handler"), daemon=True).start()
+                    threading.Thread(target=safe_run, args=(callback_entry, upd["callback_query"], "Callback handler"), daemon=True).start()
         except Exception as e:
             print("Loop error", scrub(e))
             owner_alert("Polling loop", e, throttle_key="loop")
