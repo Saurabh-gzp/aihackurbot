@@ -473,13 +473,8 @@ def send_settings(chat_id, user_id, message_id=None):
     markup["inline_keyboard"].append(
         [{"text": "🤖 Model", "callback_data": "model", "style": "primary"},
          {"text": "🔌 My AI (Own API)", "callback_data": "myai", "style": "success"}])
-    vr = (users.find_one({"user_id": user_id}, {"voice_reply": 1}) or {}).get("voice_reply")
-    markup["inline_keyboard"].append(
-        [{"text": f"🎙 Voice reply: {'✅ ON' if vr else '⬜ OFF'}",
-          "callback_data": "voicereply"}])
     edit_or_send(chat_id,
-         f"⚙️ Settings\n\n🌐 Language: {LANGUAGES[current][0]}\n\n"
-         "Choose your reply language below. It applies to all your chats with this bot.",
+         f"⚙️ Settings\n\n🌐 Language: {LANGUAGES[current][0]}",
          reply_markup=markup, message_id=message_id)
 
 def send_model_switcher(chat_id, user_id, message_id=None, page=0):
@@ -500,8 +495,6 @@ def send_model_switcher(chat_id, user_id, message_id=None, page=0):
     keys = [f"{e['base']}|{e['model']}" for e in entries]
     rows = [[{"text": ("✅ " if pref not in keys else "") + "✨ Auto (default)",
               "callback_data": "model:set:auto"}]]
-    pref_entry = next((e for i, e in enumerate(entries)
-                       if pref == keys[i]), None)
     for i, e in enumerate(entries[page * per_page:(page + 1) * per_page],
                           start=page * per_page):
         lock = "🔒 " if e.get("hidden") else ""
@@ -516,18 +509,13 @@ def send_model_switcher(chat_id, user_id, message_id=None, page=0):
     if nav:
         rows.append(nav)
     rows.append([{"text": "⬅️ Settings", "callback_data": "settings"}])
-    hint = ("\n\n🎨 Image model selected: send a prompt to CREATE an image, "
-            "or send a photo with a caption to EDIT it."
-            if pref_entry and pref_entry["purpose"] == "image" else "")
     owner_note = ("\n🔒 = hidden from users, owner-only. You see every model "
                   "of every ON provider."
                   if user_id == ADMIN_ID else "")
     edit_or_send(chat_id,
-        "🤖 Model\n\nChoose which model answers you. "
-        "Auto uses the bot default. If your model is busy, bot falls back automatically.\n"
-        "💬 chat · 👁 vision · 🎨 image create/edit · 🎙 voice · 🔊 transcription"
+        "🤖 Model"
         + (f"\n{len(entries)} models • page {page + 1}/{pages}" if pages > 1 else "")
-        + owner_note + hint,
+        + owner_note,
         reply_markup={"inline_keyboard": rows}, message_id=message_id)
 
 def myai_groups(user_id):
@@ -550,8 +538,7 @@ def send_myai(chat_id, user_id, message_id=None):
     rows.append([{"text": "➕ Add My API", "callback_data": "myai:add", "style": "success"}])
     rows.append([{"text": "⬅️ Settings", "callback_data": "settings"}])
     edit_or_send(chat_id,
-        "🔌 **My AI**\n\nAdd your own OpenAI-compatible API and use it without limits.\n"
-        "Your API works only for you and is never shown to anyone else.",
+        "🔌 **My AI**",
         reply_markup={"inline_keyboard": rows}, message_id=message_id)
 
 def send_myai_provider_detail(chat_id, user_id, name, message_id=None):
@@ -2515,8 +2502,8 @@ def count_prompt(user_id):
 
 STRINGS = {
  "en": {
-  "welcome": "👋 **Welcome, {name}**\n\n🤖 **Uncensored AI**\nYour personal AI assistant on Telegram.\n\n💬 Chat  •  📷 Photos  •  📄 Files  •  🎙 Voice\n\nType your question below 👇",
-  "help": "❓ **Help**\n\n💬 **Chat** — type any question\n📷 **Photo/Video** — send with your question\n🎨 **Image** — pick a 🎨 model in 🤖 Model and send a prompt, or send a photo with caption `edit: make it night`\n📄 **File** — send pdf/docx/txt/code for a summary (max 2MB)\n🎙 **Voice** — send a voice message\n🔍 **Inline** — `@aihackurbot question` in any chat\n🔌 **My AI** — Settings → add your own API\n\n⌨️ /start  /settings  /me  /export  /reset",
+  "welcome": "👋 **Welcome, {name}**\n\n🤖 **Uncensored AI**",
+  "help": "❓ **Help**\n\n/start\n/settings\n/me\n/export\n/reset\n/stop",
   "join": "🔒 Your free limit is over ({limit} prompts).\n\nTo continue the conversation, join our channel:\n📢 {channel}\n\nAfter joining, tap the ✅ I Joined button.",
   "joined_ok": "✅ Welcome! You can chat unlimited now. Send your message 👇",
   "chat_start": "💬 **Let's get started!**\n\nType your question and send it — I'll reply right away. 👇",
@@ -5377,7 +5364,7 @@ def health_server():
     from http.server import BaseHTTPRequestHandler, HTTPServer
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
-            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-ticker")
+            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-nocaps")
         def log_message(self, *a): pass
     HTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), H).serve_forever()
 
@@ -5421,12 +5408,14 @@ def main():
     tg("setMyCommands", commands=[
         {"command": "start", "description": "Start / main menu"},
         {"command": "settings", "description": "Language settings"},
-        {"command": "stop", "description": "Stop AI response instantly"},
+        {"command": "stop", "description": "Stop"},
         {"command": "reset", "description": "Clear chat history"},
-        {"command": "me", "description": "My profile & limit"},
+        {"command": "me", "description": "My profile"},
         {"command": "export", "description": "Download chat history"},
-        {"command": "help", "description": "Help & features"},
+        {"command": "help", "description": "Help"},
     ])
+    tg("setMyDescription", description="Uncensored AI")
+    tg("setMyShortDescription", short_description="Uncensored AI")
     tg("setChatMenuButton", menu_button={"type": "commands"})
     # NOTE: Bot API has no setMySettings method. Inline mode, inline
     # placeholder and guest mode are BotFather toggles (/setinline,
