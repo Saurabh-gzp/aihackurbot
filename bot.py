@@ -1208,6 +1208,7 @@ def ai_stream(chat_id, user_id, text, hist_key=None):
         full = ""; tried += 1; t0 = time.time(); tok = None
         content_full = ""; reason_full = ""; finish_r = ""
         try:
+            print("attempt", api.get("name"), api.get("model"), "sysprompt", provider_use_system_prompt(api), flush=True)
             with SESSION.post(api["base_url"].rstrip("/") + "/chat/completions",
                 headers={"Authorization": f"Bearer {api['api_key']}"},
                 json={"model": api["model"], "messages": fit_history(msgs_for_provider(msgs, lang, api), api.get("context_length")), "stream": True},
@@ -1311,6 +1312,7 @@ def ai_reply(user_id, text, hist_key=None, store=True):
         api = attempts[idx]; idx += 1
         t0 = time.time()
         try:
+            print("attempt", api.get("name"), api.get("model"), "sysprompt", provider_use_system_prompt(api), flush=True)
             r = SESSION.post(api["base_url"].rstrip("/") + "/chat/completions",
                 headers={"Authorization": f"Bearer {api['api_key']}"},
                 json={"model": api["model"], "messages": fit_history(msgs_for_provider(msgs, lang, api), api.get("context_length"))},
@@ -5724,7 +5726,7 @@ def health_server():
     from http.server import BaseHTTPRequestHandler, HTTPServer
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
-            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-sysprompt-toggle")
+            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-sysprompt-log")
         def log_message(self, *a): pass
     HTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), H).serve_forever()
 
