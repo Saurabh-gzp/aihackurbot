@@ -173,9 +173,30 @@ FORMAT_RULES = (
     "lists unless they genuinely help. No excessive emoji."
 )
 
-def system_prompt(lang):
+def provider_use_system_prompt(api):
+    """Per-provider toggle (owner panel 🧠 System Prompt). Stored as
+    "use_system_prompt" on the provider's key docs; missing/None = ON
+    (default for every existing and new provider)."""
+    return (api or {}).get("use_system_prompt", True) is not False
+
+def system_prompt(lang, use_owner_prompt=True):
     rule = LANGUAGES.get(lang, LANGUAGES[DEFAULT_LANG])[1]
+    if not use_owner_prompt:
+        # Provider toggle OFF: drop ONLY the owner's custom system prompt
+        # text; language rule + format rules still apply so replies stay
+        # in the user's language and Telegram-friendly.
+        return f"{rule}\n\n{FORMAT_RULES}"
     return f"{get_system_prompt()}\n\n{rule}\n\n{FORMAT_RULES}"
+
+def msgs_for_provider(msgs, lang, api):
+    """Copy of msgs with the system message rebuilt for THIS provider's
+    🧠 toggle. Called per attempt, so a fallback to another provider
+    always matches that provider's ON/OFF state."""
+    sys_msg = {"role": "system",
+               "content": system_prompt(lang, provider_use_system_prompt(api))}
+    if msgs and msgs[0].get("role") == "system":
+        return [sys_msg] + list(msgs[1:])
+    return [sys_msg] + list(msgs)
 
 _lang_cache = {}
 def user_lang(user_id):
@@ -576,7 +597,8 @@ def send_myai_provider_detail(chat_id, user_id, name, message_id=None):
         f"🔌 {provider_name(first['name'])}\n"
         f"Model: {first['model']}\nBase URL: {first['base_url']}\n"
         f"Keys: {on}/{len(g)} enabled (bot rotates them automatically)\n"
-        f"🧩 {', '.join(CAP_ICON[c] for c in api_caps(first))}\n\n"
+        f"🧩 {', '.join(CAP_ICON[c] for c in api_caps(first))}\n"
+        f"🧠 System Prompt: {'✅ ON' if provider_use_system_prompt(first) else '❌ OFF'}\n\n"
         "Tap a key to enable/disable it. 🗑 deletes that key.",
         reply_markup={"inline_keyboard": [
             *key_rows,
@@ -586,6 +608,8 @@ def send_myai_provider_detail(chat_id, user_id, name, message_id=None):
             [{"text": "🔴 Disable All" if on else "🟢 Enable All",
               "callback_data": f"myai:toggle:{first['name']}"},
              {"text": "🗑 Delete Provider", "callback_data": f"myai:del:{first['name']}", "style": "danger"}],
+            [{"text": f"🧠 System Prompt: {'✅ ON' if provider_use_system_prompt(first) else '❌ OFF'}",
+              "callback_data": f"myai:sysptoggle:{first['name']}"}],
             [{"text": "⬅️ My AI", "callback_data": "myai"}]]},
         message_id=message_id)
 
@@ -1149,7 +1173,8 @@ def ai_stream(chat_id, user_id, text, hist_key=None):
     hist_key = user_id if hist_key is None else hist_key
     hist = list(history.find({"user_id": hist_key},
                 {"_id": 0, "role": 1, "content": 1}).sort("ts", 1))
-    msgs = [{"role": "system", "content": system_prompt(user_lang(user_id))}]
+    lang = user_lang(user_id)
+    msgs = [{"role": "system", "content": system_prompt(lang)}]
     msgs += [{"role": h["role"], "content": h["content"]} for h in hist]
     msgs.append({"role": "user", "content": text})
     draft_id = (int(time.time() * 1000) * 1000 + user_id % 1000) % 2000000000
@@ -1185,7 +1210,7 @@ def ai_stream(chat_id, user_id, text, hist_key=None):
         try:
             with SESSION.post(api["base_url"].rstrip("/") + "/chat/completions",
                 headers={"Authorization": f"Bearer {api['api_key']}"},
-                json={"model": api["model"], "messages": fit_history(list(msgs), api.get("context_length")), "stream": True},
+                json={"model": api["model"], "messages": fit_history(msgs_for_provider(msgs, lang, api), api.get("context_length")), "stream": True},
                 timeout=(10, 60), stream=True) as r:
                 if r.status_code != 200:
                     body = scrub(r.text[:200])
@@ -1275,7 +1300,8 @@ def ai_reply(user_id, text, hist_key=None, store=True):
     hist_key = user_id if hist_key is None else hist_key
     hist = list(history.find({"user_id": hist_key},
                 {"_id": 0, "role": 1, "content": 1}).sort("ts", 1)) if store else []
-    msgs = [{"role": "system", "content": system_prompt(user_lang(user_id))}]
+    lang = user_lang(user_id)
+    msgs = [{"role": "system", "content": system_prompt(lang)}]
     msgs += [{"role": h["role"], "content": h["content"]} for h in hist]
     msgs.append({"role": "user", "content": text})
     last_err = "No API configured. Admin: /addapi name|base_url|api_key|model"
@@ -1287,7 +1313,7 @@ def ai_reply(user_id, text, hist_key=None, store=True):
         try:
             r = SESSION.post(api["base_url"].rstrip("/") + "/chat/completions",
                 headers={"Authorization": f"Bearer {api['api_key']}"},
-                json={"model": api["model"], "messages": fit_history(list(msgs), api.get("context_length"))},
+                json={"model": api["model"], "messages": fit_history(msgs_for_provider(msgs, lang, api), api.get("context_length"))},
                 timeout=120)
             data = r.json()
             reply = extract_reply_text(data) if r.status_code == 200 else ""
@@ -2003,7 +2029,9 @@ def send_provider_detail(chat_id, name, message_id=None):
          f"🧩 Capabilities: {', '.join(CAP_ICON[c] for c in caps)}\n"
          f"⭐ Default for: {', '.join(defaults) if defaults else '—'}\n"
          f"👁 Main model in switcher: {'✅ Yes' if vis else '❌ No'}\n"
-         f"🎛 Models shown to users: {len(shown)}\n\n"
+         f"🎛 Models shown to users: {len(shown)}\n"
+         f"🧠 System Prompt: {'✅ ON' if provider_use_system_prompt(first) else '❌ OFF'}"
+         f"{'' if provider_use_system_prompt(first) else ' (owner prompt not sent to this provider)'}\n\n"
          "Tap a key to enable/disable it. 🗑 deletes that key.\n"
          "Tap capability to toggle (whole provider). ⭐ row = default for that category.",
          reply_markup={"inline_keyboard": [
@@ -2020,6 +2048,8 @@ def send_provider_detail(chat_id, name, message_id=None):
              [{"text": "🔴 Disable All" if on else "🟢 Enable All",
                "callback_data": f"adm:toggle:{first['name']}"},
               {"text": "🗑 Delete Provider", "callback_data": f"adm:del:{first['name']}"}],
+             [{"text": f"🧠 System Prompt: {'✅ ON' if provider_use_system_prompt(first) else '❌ OFF'}",
+               "callback_data": f"adm:sysptoggle:{first['name']}"}],
              *cap_btns, *def_btns,
              [{"text": "⬅️ My APIs", "callback_data": "adm:list"}],
          ]}, message_id=message_id)
@@ -2553,6 +2583,7 @@ def handle_admin_text(msg):
         apis.insert_one({"name": f"{base_name}-{n:02d}", "base_url": first["base_url"],
                          "api_key": text, "model": first["model"],
                          "caps": api_caps(first),
+                         "use_system_prompt": provider_use_system_prompt(first),
                          "context_length": first.get("context_length"),
                          "priority": (last["priority"] + 1) if last else 1,
                          "enabled": True})
@@ -2902,7 +2933,8 @@ def _vision_reply(chat_id, user_id, hist_key, caption, raw_images, label):
     with Copy button on success."""
     recent = list(history.find({"user_id": hist_key},
         {"_id": 0, "role": 1, "content": 1}).sort("ts", -1).limit(4))[::-1]
-    base_msgs = [{"role": "system", "content": system_prompt(user_lang(user_id))}]
+    lang = user_lang(user_id)
+    base_msgs = [{"role": "system", "content": system_prompt(lang)}]
     base_msgs += [{"role": h["role"], "content": h["content"]} for h in recent]
     vision_attempts = ordered_apis("vision", user_id)
     wait_mid = None; v_start = time.time()
@@ -2910,9 +2942,10 @@ def _vision_reply(chat_id, user_id, hist_key, caption, raw_images, label):
         for max_dim in (1024, 512):  # 2nd pass only on empty reply
             t0 = time.time()
             try:
-                msgs = base_msgs + [{"role": "user", "content":
-                    [{"type": "text", "text": caption}]
-                    + _image_parts(raw_images, max_dim)}]
+                msgs = msgs_for_provider(base_msgs, lang, api) + \
+                    [{"role": "user", "content":
+                      [{"type": "text", "text": caption}]
+                      + _image_parts(raw_images, max_dim)}]
                 r = SESSION.post(api["base_url"].rstrip("/") + "/chat/completions",
                     headers={"Authorization": f"Bearer {api['api_key']}"},
                     json={"model": api["model"], "messages": msgs}, timeout=120)
@@ -4156,6 +4189,7 @@ def handle_myai_text(msg):
         user_apis.insert_one({"user_id": user_id, "name": f"{base_name}-{n:02d}",
             "base_url": first["base_url"], "api_key": text, "model": first["model"],
             "caps": api_caps(first), "context_length": first.get("context_length"),
+            "use_system_prompt": provider_use_system_prompt(first),
             "enabled": True})
         clear_state(user_id)
         send(chat_id, f"✅ Key added to {base_name}. Keys rotate automatically.")
@@ -4287,6 +4321,14 @@ def handle_callback(cb):
                 user_apis.update_many(
                     {"user_id": user_id, "base_url": g[0]["base_url"], "model": g[0]["model"]},
                     {"$set": {"enabled": turn_on}})
+            return send_myai_provider_detail(chat_id, user_id, arg, message_id=mid)
+        if action == "sysptoggle":
+            g = myai_group_of(user_id, arg)
+            if g:
+                user_apis.update_many(
+                    {"user_id": user_id, "base_url": g[0]["base_url"]},
+                    {"$set": {"use_system_prompt":
+                              not provider_use_system_prompt(g[0])}})
             return send_myai_provider_detail(chat_id, user_id, arg, message_id=mid)
         if action == "del":
             g = myai_group_of(user_id, arg)
@@ -4445,6 +4487,15 @@ def handle_callback(cb):
             set_state(user_id, step="channel")
             edit_or_send(chat_id, f"📢 Current channel: {channel_name()}\nSend the new channel username, e.g. @rkgamersbgmi",
                 message_id=mid)
+        elif action == "sysptoggle":
+            g = group_of(arg)
+            if g:
+                # whole provider = every key doc on this base_url, so all
+                # its models/keys share one toggle state
+                apis.update_many({"base_url": g[0]["base_url"]},
+                                 {"$set": {"use_system_prompt":
+                                           not provider_use_system_prompt(g[0])}})
+            send_provider_detail(chat_id, arg, message_id=mid)
         elif action == "cap":
             nm, cap = arg.rsplit(":", 1)
             g = group_of(nm)
@@ -5673,7 +5724,7 @@ def health_server():
     from http.server import BaseHTTPRequestHandler, HTTPServer
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
-            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-pollfix")
+            self.send_response(200); self.end_headers(); self.wfile.write(b"OK v-sysprompt-toggle")
         def log_message(self, *a): pass
     HTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), H).serve_forever()
 
